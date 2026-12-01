@@ -70,12 +70,12 @@ import {
   setVideoDiscoveryAvailability,
 } from "../../data/videoDiscovery";
 import { resendSignupConfirmation } from "../../auth/auth";
-import type { SystemColors } from "../../systemColors";
+import { brandColors, type SystemColors } from "../../systemColors";
 import { IdentityVerifiedBadge } from "../IdentityVerifiedBadge";
 import { SupportTicketPanel } from "./SupportTicketPanel";
 import { ProfilePhotoGallery } from "../ProfilePhotoGallery";
 
-const PROFILE_ACCENT = "#E98B78";
+const PROFILE_ACCENT = brandColors.accent;
 import type { ProfileStyles } from "./ProfileScreen";
 import { useProfilePhotoUrls } from "./useProfilePhotoUrls";
 
@@ -1436,7 +1436,7 @@ function NotificationSettingsPanel({
         {
           key: "newLikes",
           title: "New likes",
-          description: "When someone likes your profile.",
+          description: "When someone likes your profile or reacts to a Moment.",
         },
         {
           key: "newMatches",

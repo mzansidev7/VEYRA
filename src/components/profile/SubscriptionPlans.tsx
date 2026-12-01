@@ -8,11 +8,11 @@ import {
   View,
 } from "react-native";
 import { Check, ChevronLeft, Crown, Sparkles, X } from "lucide-react-native";
-import type { SystemColors } from "../../systemColors";
+import { brandColors, type SystemColors } from "../../systemColors";
 import { ProfileMenuItem } from "./ProfileControls";
 import type { ProfileStyles } from "./ProfileScreen";
 
-const PROFILE_ACCENT = "#E98B78";
+const PROFILE_ACCENT = brandColors.accent;
 
 type Plan = {
   name: string;

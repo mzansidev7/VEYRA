@@ -3,5 +3,8 @@ project_id = "veyra"
 [functions.notification-management]
 verify_jwt = false
 
+[functions.moments]
+verify_jwt = false
+
 [auth.email]
 enable_confirmations = false

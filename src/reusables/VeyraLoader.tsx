@@ -4,11 +4,11 @@ import {
   Animated,
   Easing,
   Image,
+  Platform,
   StyleSheet,
   Text,
   View,
 } from "react-native";
-import Svg, { Circle, Defs, LinearGradient, Stop } from "react-native-svg";
 
 type VeyraLoaderProps = {
   size?: number | "small" | "medium" | "large";
@@ -56,7 +56,7 @@ export default function VeyraLoader({
           toValue: 1,
           duration: 1000,
           easing: Easing.linear,
-          useNativeDriver: true,
+          useNativeDriver: Platform.OS !== "web",
         }),
       );
 
@@ -67,7 +67,7 @@ export default function VeyraLoader({
             toValue: 1,
             duration: 900,
             easing: Easing.inOut(Easing.ease),
-            useNativeDriver: true,
+            useNativeDriver: Platform.OS !== "web",
           }),
 
           Animated.delay(500),
@@ -76,7 +76,7 @@ export default function VeyraLoader({
             toValue: 2,
             duration: 900,
             easing: Easing.inOut(Easing.ease),
-            useNativeDriver: true,
+            useNativeDriver: Platform.OS !== "web",
           }),
 
           Animated.delay(500),
@@ -129,9 +129,6 @@ export default function VeyraLoader({
     ],
   };
 
-  const radius = (dimension - strokeWidth) / 2;
-  const circumference = 2 * Math.PI * radius;
-
   return (
     <View
       style={styles.container}
@@ -153,50 +150,42 @@ export default function VeyraLoader({
         />
       </Animated.View>
 
-      {/* Animated gradient spinner */}
+      {/* Animated spinner */}
       {loaderShown && (
-        <Animated.View style={spinnerStyle}>
-          <Svg width={dimension} height={dimension}>
-            <Defs>
-              <LinearGradient
-                id="veyraGradient"
-                x1="0%"
-                y1="0%"
-                x2="100%"
-                y2="100%"
-              >
-                <Stop offset="0%" stopColor="#8B00FF" />
-                <Stop offset="55%" stopColor="#E000C8" />
-                <Stop offset="100%" stopColor="#FF315F" />
-              </LinearGradient>
-            </Defs>
-
-            {/* Background track */}
-            <Circle
-              cx={dimension / 2}
-              cy={dimension / 2}
-              r={radius}
-              fill="none"
-              stroke="#766A75"
-              strokeOpacity={0.2}
-              strokeWidth={strokeWidth}
-            />
-
-            {/* Gradient progress arc */}
-            <Circle
-              cx={dimension / 2}
-              cy={dimension / 2}
-              r={radius}
-              fill="none"
-              stroke="url(#veyraGradient)"
-              strokeWidth={strokeWidth}
-              strokeLinecap="round"
-              strokeDasharray={`${circumference * 0.72} ${circumference}`}
-              rotation="-90"
-              origin={`${dimension / 2}, ${dimension / 2}`}
-            />
-          </Svg>
-        </Animated.View>
+        <View
+          style={{
+            width: dimension,
+            height: dimension,
+            alignItems: "center",
+            justifyContent: "center",
+          }}
+        >
+          <View
+            style={[
+              StyleSheet.absoluteFill,
+              {
+                borderRadius: dimension / 2,
+                borderWidth: strokeWidth,
+                borderColor: "#8E91B0",
+                opacity: 0.2,
+              },
+            ]}
+          />
+          <Animated.View
+            style={[
+              StyleSheet.absoluteFill,
+              {
+                borderRadius: dimension / 2,
+                borderWidth: strokeWidth,
+                borderColor: "transparent",
+                borderTopColor: "#7772C9",
+                borderRightColor: "#CE54E5",
+                borderBottomColor: "#B7A6F2",
+              },
+              spinnerStyle,
+            ]}
+          />
+        </View>
       )}
       {/* Optional loading label */}
       {label ? <Text style={styles.label}>{label}</Text> : null}
@@ -212,7 +201,7 @@ const styles = StyleSheet.create({
   },
 
   label: {
-    color: "#766A75",
+    color: "#8E91B0",
     fontSize: 13,
     fontWeight: "500",
     textAlign: "center",

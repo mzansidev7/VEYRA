@@ -42,10 +42,35 @@ Deno.serve(async (request: Request) => {
   const adminClient = createClient(supabaseUrl, serviceRoleKey, {
     auth: { persistSession: false, autoRefreshToken: false },
   });
+  const { data: hasRetainedMoments, error: retentionCheckError } =
+    await adminClient.rpc("account_has_active_moment_retention_holds", {
+      p_user_id: user.id,
+    });
+  if (retentionCheckError || typeof hasRetainedMoments !== "boolean") {
+    console.error(
+      "Could not check Moment retention before account deletion.",
+      retentionCheckError,
+    );
+    return jsonResponse(
+      { error: "Account retention requirements could not be verified." },
+      500,
+    );
+  }
+  if (hasRetainedMoments) {
+    return jsonResponse(
+      {
+        error:
+          "Account deletion is paused while a Moment is preserved for an active safety or legal retention requirement.",
+      },
+      409,
+    );
+  }
+
   for (const bucket of [
     "profile-photos",
     "profile-voice-intros",
     "verification-evidence",
+    "moments",
   ]) {
     const cleanupError = await removeUserFiles(
       adminClient,

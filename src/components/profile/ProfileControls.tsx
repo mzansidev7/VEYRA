@@ -1,13 +1,5 @@
-import {
-  Image,
-  Pressable,
-  Text,
-  View,
-} from "react-native";
-import {
-  ChevronRight,
-  type LucideIcon,
-} from "lucide-react-native";
+import { Image, Pressable, Text, View } from "react-native";
+import { ChevronRight, type LucideIcon } from "lucide-react-native";
 import type { SystemColors } from "../../systemColors";
 import type { ProfileStyles } from "./ProfileScreen";
 import { useProfilePhotoUrls } from "./useProfilePhotoUrls";
@@ -36,9 +28,7 @@ export function ProfilePhotoGrid({
           featured
           index={0}
           onPress={() =>
-            visiblePhotos[0]
-              ? onOpenPhoto(0, resolvedPhotos)
-              : onEditPhotos()
+            visiblePhotos[0] ? onOpenPhoto(0, resolvedPhotos) : onEditPhotos()
           }
         />
         <View style={styles.photoSide}>
@@ -48,9 +38,7 @@ export function ProfilePhotoGrid({
             styles={styles}
             index={1}
             onPress={() =>
-              visiblePhotos[1]
-                ? onOpenPhoto(1, resolvedPhotos)
-                : onEditPhotos()
+              visiblePhotos[1] ? onOpenPhoto(1, resolvedPhotos) : onEditPhotos()
             }
           />
           <PhotoTile
@@ -65,9 +53,7 @@ export function ProfilePhotoGrid({
             styles={styles}
             index={2}
             onPress={() =>
-              visiblePhotos[2]
-                ? onOpenPhoto(2, resolvedPhotos)
-                : onEditPhotos()
+              visiblePhotos[2] ? onOpenPhoto(2, resolvedPhotos) : onEditPhotos()
             }
           />
         </View>
@@ -100,7 +86,7 @@ function PhotoTile({
     <Pressable
       accessibilityRole="button"
       accessibilityLabel={
-        uri ? `View profile photo ${index + 1}` : label ?? "Add a photo"
+        uri ? `View profile photo ${index + 1}` : (label ?? "Add a photo")
       }
       onPress={onPress}
       style={[styles.photoTile, featured && styles.featuredPhotoTile]}
@@ -158,12 +144,9 @@ export function IdentityCard({
     <Pressable
       accessibilityRole="button"
       onPress={onPress}
-      style={({ pressed }) => [
-        styles.identityCard,
-        pressed && styles.pressed,
-      ]}
+      style={({ pressed }) => [styles.identityCard, pressed && styles.pressed]}
     >
-      <Icon color="#E98B78" size={19} strokeWidth={1.8} />
+      <Icon color={colors.accent} size={19} strokeWidth={1.8} />
       <Text style={styles.identityCardTitle}>{title}</Text>
       <Text style={styles.identityCardSubtitle}>{subtitle}</Text>
       <ChevronRight
@@ -192,24 +175,59 @@ export function ProfileMenuItem({
   onPress: () => void;
   isLast?: boolean;
 }) {
+  const isLogout = title === "Log out";
+
   return (
     <Pressable
       accessibilityRole="button"
       onPress={onPress}
       style={({ pressed }) => [
         styles.menuItem,
+        isLogout && {
+          backgroundColor: `${colors.error}12`,
+          borderColor: `${colors.error}66`,
+          borderRadius: 14,
+          borderWidth: 1,
+          paddingHorizontal: 9,
+        },
         !isLast && styles.menuItemDivider,
         pressed && styles.pressed,
       ]}
     >
-      <View style={styles.menuIcon}>
-        <Icon color={colors.textSecondary} size={17} strokeWidth={1.8} />
+      <View
+        style={[
+          styles.menuIcon,
+          isLogout && { backgroundColor: `${colors.error}22` },
+        ]}
+      >
+        <Icon
+          color={isLogout ? colors.error : colors.textSecondary}
+          size={17}
+          strokeWidth={1.8}
+        />
       </View>
       <View style={styles.menuCopy}>
-        <Text style={styles.menuTitle}>{title}</Text>
-        <Text style={styles.menuSubtitle}>{subtitle}</Text>
+        <Text
+          style={[
+            styles.menuTitle,
+            { color: isLogout ? colors.error : colors.text },
+          ]}
+        >
+          {title}
+        </Text>
+        <Text
+          style={[
+            styles.menuSubtitle,
+            { color: isLogout ? colors.error : colors.textMuted },
+          ]}
+        >
+          {subtitle}
+        </Text>
       </View>
-      <ChevronRight color={colors.textMuted} size={17} />
+      <ChevronRight
+        color={isLogout ? colors.error : colors.textMuted}
+        size={17}
+      />
     </Pressable>
   );
 }

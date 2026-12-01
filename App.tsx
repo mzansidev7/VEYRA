@@ -61,7 +61,11 @@ import { supabaseAuth, supabaseClient } from "./src/lib/supabaseClient";
 import { OnboardingFlow } from "./src/auth/OnboardingFlow";
 import { IdentityVerifiedBadge } from "./src/components/IdentityVerifiedBadge";
 import { ChatScreen } from "./src/components/chat/ChatScreen";
-import { getChatFeed } from "./src/data/chat";
+import {
+  clearSessionLockedMessagesCache,
+  getChatFeed,
+  removeChatCache,
+} from "./src/data/chat";
 import { VideoDiscoveryScreen } from "./src/components/video/VideoDiscoveryScreen";
 import { ChemistryScreen } from "./src/components/chemistry/ChemistryScreen";
 import { ProfileScreen } from "./src/components/profile/ProfileScreen";
@@ -115,7 +119,12 @@ import {
   type MemberNotification,
 } from "./src/data/memberNotifications";
 import { removeVerificationDataCache } from "./src/asyncStore/profileStore/verificationSettingsStore";
-import { blockUser, hideProfile } from "./src/data/privacySettings";
+import {
+  blockUser,
+  hideProfile,
+  reportAndBlockProfile,
+  type SafetyReportReason,
+} from "./src/data/privacySettings";
 import { recordMemberActivity } from "./src/data/support";
 import { startAppPresence, useOnlineStatuses } from "./src/data/onlinePresence";
 import { getVideoDiscoveryStatus } from "./src/data/videoDiscovery";
@@ -136,6 +145,17 @@ type NotificationFilter = "all" | "unread" | "read";
 type Person = DiscoveryPerson;
 type SwipeAction = DiscoveryAction;
 
+const SAFETY_REPORT_REASONS: {
+  value: SafetyReportReason;
+  label: string;
+}[] = [
+  { value: "inappropriate", label: "Inappropriate content" },
+  { value: "harassment", label: "Harassment or bullying" },
+  { value: "spam", label: "Spam or scam" },
+  { value: "fake_profile", label: "Fake profile" },
+  { value: "other", label: "Something else" },
+];
+
 const COMPATIBILITY_DIMENSIONS: {
   key: keyof Omit<CompatibilityBreakdown, "version">;
   label: string;
@@ -153,8 +173,8 @@ const COMPATIBILITY_DIMENSIONS: {
   { key: "communication", label: "Communication", weight: 10 },
 ];
 
-const ACCENT = "#E98B78";
-const MUTED = "#B8AEB2";
+const ACCENT = brandColors.accent;
+const MUTED = "#B8B9D2";
 
 type AuthStage = "loading" | "signed-out" | "onboarding" | "discover" | "error";
 
@@ -228,6 +248,7 @@ function AppContent() {
   const loadUserProfile = useCallback(async (currentUser: User) => {
     const attempt = ++authLoadAttempt.current;
     activeUserId.current = currentUser.id;
+    clearSessionLockedMessagesCache();
     setUser(currentUser);
     setAuthError("");
     setSessionNotice("");
@@ -279,6 +300,7 @@ function AppContent() {
         return;
       }
       if (event !== "INITIAL_SESSION" && event !== "SIGNED_OUT") return;
+      clearSessionLockedMessagesCache();
       authLoadAttempt.current += 1;
       activeUserId.current = null;
       setUser(null);
@@ -298,6 +320,7 @@ function AppContent() {
       if (state === "active") {
         void client.auth.startAutoRefresh();
       } else {
+        clearSessionLockedMessagesCache();
         void client.auth.stopAutoRefresh();
       }
     });
@@ -441,6 +464,7 @@ function AppContent() {
           try {
             await Promise.all([
               removeLocalDatingProfile(user.id),
+              removeChatCache(user.id),
               removePrivacySettingsCache(user.id),
               removeNotificationSettingsCache(user.id),
               removeLikesTabCache(user.id),
@@ -593,9 +617,12 @@ function DiscoveryApp({
   const [decisionError, setDecisionError] = useState("");
   const [isSavingDecision, setIsSavingDecision] = useState(false);
   const [safetyPrompt, setSafetyPrompt] = useState<
-    "menu" | "hide" | "block" | null
+    "menu" | "hide" | "block" | "report" | null
   >(null);
+  const [safetyReportReason, setSafetyReportReason] =
+    useState<SafetyReportReason>("inappropriate");
   const [safetyError, setSafetyError] = useState("");
+  const [safetyNotice, setSafetyNotice] = useState("");
   const [isUpdatingSafety, setIsUpdatingSafety] = useState(false);
   const [compatibilityPerson, setCompatibilityPerson] = useState<Person | null>(
     null,
@@ -641,10 +668,20 @@ function DiscoveryApp({
   const locallyDismissedDailyIds = useRef(new Set<string>());
   const locallyDismissedExploreIds = useRef(new Set<string>());
   const dailyCycleExpiresAt = useRef<string | null>(null);
+  const isDailyCycleExpired =
+    dailyFeed !== null && Date.parse(dailyFeed.expiresAt) <= clock;
+  const isDailyFeedExpired = discoveryMode === "daily" && isDailyCycleExpired;
+  const isExploreUnlocked =
+    dailyFeed !== null &&
+    !isDailyCycleExpired &&
+    (dailyFeed.selectedCount === 0 ||
+      dailyFeed.exploredCount >= dailyFeed.selectedCount);
   const currentPerson =
     discoveryMode === "daily"
       ? (dailyFeed?.recommendations[0] ?? null)
-      : (exploreFeed?.profiles[exploreProfileIndex] ?? null);
+      : isExploreUnlocked
+        ? (exploreFeed?.profiles[exploreProfileIndex] ?? null)
+        : null;
   const incomingLikes = likesFeed?.incoming ?? [];
   const sentLikes = likesFeed?.sent ?? [];
   const orderedMatches = [...(likesFeed?.matches ?? [])].sort((left, right) => {
@@ -1034,6 +1071,10 @@ function DiscoveryApp({
   const loadExplore = useCallback(
     async (radiusKm = exploreRadiusKm, intention = exploreIntention) => {
       const attempt = ++exploreLoadAttempt.current;
+      if (!isExploreUnlocked) {
+        setIsLoadingExplore(false);
+        return;
+      }
       if (!hasLoadedExplore.current) setIsLoadingExplore(true);
       setExploreError("");
       try {
@@ -1060,7 +1101,7 @@ function DiscoveryApp({
         }
       }
     },
-    [exploreIntention, exploreRadiusKm],
+    [exploreIntention, exploreRadiusKm, isExploreUnlocked],
   );
 
   useEffect(() => {
@@ -1398,7 +1439,11 @@ function DiscoveryApp({
       return `Resets in ${Math.ceil(remaining / 1_000)}s`;
     }
     const totalMinutes = Math.ceil(remaining / 60_000);
-    return `Resets in ${totalMinutes}m`;
+    const hours = Math.floor(totalMinutes / 60);
+    const minutes = totalMinutes % 60;
+    return hours > 0
+      ? `Resets in ${hours}h ${minutes}m`
+      : `Resets in ${minutes}m`;
   }, [clock, exploreFeed]);
 
   const navigateToTab = (tab: Tab) => {
@@ -1429,10 +1474,12 @@ function DiscoveryApp({
     return () => clearTimeout(timer);
   }, [activeTab, clock, discoveryMode, exploreFeed, loadExplore]);
 
-  const isDailyFeedExpired =
-    discoveryMode === "daily" &&
-    dailyFeed !== null &&
-    Date.parse(dailyFeed.expiresAt) <= clock;
+  useEffect(() => {
+    if (discoveryMode === "explore" && !isExploreUnlocked) {
+      setDiscoveryMode("daily");
+      setIsExploreFiltersExpanded(false);
+    }
+  }, [discoveryMode, isExploreUnlocked]);
 
   const finishSwipe = useCallback(
     (action: SwipeAction) => {
@@ -1444,6 +1491,7 @@ function DiscoveryApp({
         person.outOfRadius ||
         currentPersonAlreadyLiked ||
         (mode === "daily" && isDailyFeedExpired) ||
+        (mode === "explore" && !isExploreUnlocked) ||
         (mode === "daily" && !recommendationId) ||
         decisionInFlight.current ||
         pendingDecisionIds.current.has(person.id)
@@ -1484,6 +1532,7 @@ function DiscoveryApp({
       ).add(person.id);
       setIsSavingDecision(true);
       setDecisionError("");
+      setSafetyNotice("");
       setFeedback("SENDING YOUR DECISION…");
 
       Animated.timing(swipeX, {
@@ -1611,6 +1660,7 @@ function DiscoveryApp({
       exploreIntention,
       exploreRadiusKm,
       isDailyFeedExpired,
+      isExploreUnlocked,
       loadLikes,
       swipeX,
       swipeY,
@@ -1626,6 +1676,7 @@ function DiscoveryApp({
       target.outOfRadius ||
       currentPersonAlreadyLiked ||
       (targetMode === "daily" && isDailyFeedExpired) ||
+      (targetMode === "explore" && !isExploreUnlocked) ||
       (targetMode === "daily" && !target.recommendationId) ||
       decisionInFlight.current ||
       pendingDecisionIds.current.has(target.id) ||
@@ -1663,6 +1714,7 @@ function DiscoveryApp({
     discoveryMode,
     finishSwipe,
     isDailyFeedExpired,
+    isExploreUnlocked,
     superLikeProgress,
   ]);
 
@@ -1725,7 +1777,9 @@ function DiscoveryApp({
   const updateSafetyList = useCallback(async () => {
     if (
       !currentPerson ||
-      (safetyPrompt !== "hide" && safetyPrompt !== "block")
+      (safetyPrompt !== "hide" &&
+        safetyPrompt !== "block" &&
+        safetyPrompt !== "report")
     ) {
       return;
     }
@@ -1735,6 +1789,15 @@ function DiscoveryApp({
     try {
       if (safetyPrompt === "hide") {
         await hideProfile(userId, currentPerson.id);
+      } else if (safetyPrompt === "report") {
+        await reportAndBlockProfile(
+          userId,
+          currentPerson.id,
+          safetyReportReason,
+        );
+        setSafetyNotice(
+          "Report submitted. This member is blocked and removed from Discovery.",
+        );
       } else {
         await blockUser(userId, currentPerson.id);
       }
@@ -1758,6 +1821,7 @@ function DiscoveryApp({
     discoveryMode,
     loadDailyFive,
     loadExplore,
+    safetyReportReason,
     safetyPrompt,
     userId,
   ]);
@@ -1930,55 +1994,6 @@ function DiscoveryApp({
                   </View>
                 ) : null}
               </Pressable>
-              <View
-                style={[
-                  styles.locationButton,
-                  activeTab === "discover" && {
-                    backgroundColor: profileColors.surface,
-                    borderColor: profileColors.border,
-                  },
-                ]}
-              >
-                <Text
-                  style={[
-                    styles.locationPin,
-                    (activeTab === "discover" || activeTab === "video") && {
-                      color:
-                        activeTab === "discover"
-                          ? profileColors.primary
-                          : ACCENT,
-                    },
-                  ]}
-                >
-                  ⌖
-                </Text>
-                <Text
-                  style={[
-                    styles.locationText,
-                    (activeTab === "discover" || activeTab === "video") && {
-                      color:
-                        activeTab === "discover"
-                          ? profileColors.primary
-                          : ACCENT,
-                    },
-                  ]}
-                >
-                  {localProfile?.profile.city || "Your city"}
-                </Text>
-                <Text
-                  style={[
-                    styles.locationChevron,
-                    (activeTab === "discover" || activeTab === "video") && {
-                      color:
-                        activeTab === "discover"
-                          ? profileColors.primary
-                          : ACCENT,
-                    },
-                  ]}
-                >
-                  ⌄
-                </Text>
-              </View>
             </View>
           </View>
         ) : null}
@@ -2049,18 +2064,33 @@ function DiscoveryApp({
                   <Pressable
                     key={mode}
                     accessibilityRole="button"
-                    accessibilityState={{ selected: discoveryMode === mode }}
+                    accessibilityState={{
+                      selected: discoveryMode === mode,
+                      disabled: mode === "explore" && !isExploreUnlocked,
+                    }}
+                    disabled={mode === "explore" && !isExploreUnlocked}
                     onPress={() => {
+                      if (mode === "explore" && !isExploreUnlocked) return;
                       setDiscoveryMode(mode);
                       if (mode === "daily") setIsExploreFiltersExpanded(false);
                     }}
                     style={[
                       styles.discoveryModeButton,
+                      mode === "explore" &&
+                        !isExploreUnlocked &&
+                        styles.discoveryModeButtonLocked,
                       discoveryMode === mode && {
                         backgroundColor: profileColors.primary,
                       },
                     ]}
                   >
+                    {mode === "explore" && !isExploreUnlocked ? (
+                      <LockKeyhole
+                        color={profileColors.textSecondary}
+                        size={12}
+                        strokeWidth={2}
+                      />
+                    ) : null}
                     <Text
                       style={[
                         styles.discoveryModeText,
@@ -2077,6 +2107,26 @@ function DiscoveryApp({
                   </Pressable>
                 ))}
               </View>
+              {safetyNotice ? (
+                <Text
+                  accessibilityLiveRegion="polite"
+                  style={styles.safetyNotice}
+                >
+                  {safetyNotice}
+                </Text>
+              ) : null}
+              {!isExploreUnlocked ? (
+                <Text
+                  style={[
+                    styles.discoveryModeLockedHint,
+                    { color: profileColors.textSecondary },
+                  ]}
+                >
+                  {!dailyFeed || isDailyCycleExpired
+                    ? "A fresh Daily 5 is loading. Explore unlocks after you complete it."
+                    : "Complete today’s Daily 5 to unlock Explore."}
+                </Text>
+              ) : null}
               <View style={styles.sectionHeading}>
                 <View>
                   <Text style={styles.eyebrow}>
@@ -2287,7 +2337,7 @@ function DiscoveryApp({
                     style={[styles.emptyButton, { backgroundColor: ACCENT }]}
                   >
                     <Text
-                      style={[styles.emptyButtonText, { color: "#331B1D" }]}
+                      style={[styles.emptyButtonText, { color: "#252642" }]}
                     >
                       Try again
                     </Text>
@@ -2370,6 +2420,7 @@ function DiscoveryApp({
                             accessibilityLabel={`Safety options for ${currentPerson.name}`}
                             onPress={() => {
                               setSafetyError("");
+                              setSafetyNotice("");
                               setSafetyPrompt("menu");
                             }}
                             style={styles.safetyMenuButton}
@@ -2663,7 +2714,7 @@ function DiscoveryApp({
                             <Text
                               style={[
                                 styles.emptyButtonText,
-                                { color: "#331B1D" },
+                                { color: "#252642" },
                               ]}
                             >
                               Previous
@@ -2688,7 +2739,7 @@ function DiscoveryApp({
                           <Text
                             style={[
                               styles.emptyButtonText,
-                              { color: "#331B1D" },
+                              { color: "#252642" },
                             ]}
                           >
                             {exploreFeed &&
@@ -2752,11 +2803,14 @@ function DiscoveryApp({
                     </Text>
                     <Pressable
                       accessibilityRole="button"
-                      onPress={() => setDiscoveryMode("explore")}
+                      disabled={!isExploreUnlocked}
+                      onPress={() => {
+                        if (isExploreUnlocked) setDiscoveryMode("explore");
+                      }}
                       style={[styles.emptyButton, { backgroundColor: ACCENT }]}
                     >
                       <Text
-                        style={[styles.emptyButtonText, { color: "#331B1D" }]}
+                        style={[styles.emptyButtonText, { color: "#252642" }]}
                       >
                         Explore people →
                       </Text>
@@ -2775,7 +2829,7 @@ function DiscoveryApp({
                   </Text>
                   <Text style={styles.emptyMessage}>
                     {exploreFeed?.remainingDecisions === 0
-                      ? `Your 20 Explore decisions reset every 10 minutes. ${nextExploreResetText}.`
+                      ? `Your Explore decisions reset daily at your local midnight. ${nextExploreResetText}.`
                       : localProfile?.location.latitude === null
                         ? "Choose your city in your profile. Exact coordinates are never shown to other members."
                         : "Try a wider radius or another intention. Your exact location stays private."}
@@ -2791,7 +2845,7 @@ function DiscoveryApp({
                       style={[styles.emptyButton, { backgroundColor: ACCENT }]}
                     >
                       <Text
-                        style={[styles.emptyButtonText, { color: "#331B1D" }]}
+                        style={[styles.emptyButtonText, { color: "#252642" }]}
                       >
                         Search up to 200 km
                       </Text>
@@ -2805,7 +2859,7 @@ function DiscoveryApp({
                       style={[styles.emptyButton, { backgroundColor: ACCENT }]}
                     >
                       <Text
-                        style={[styles.emptyButtonText, { color: "#331B1D" }]}
+                        style={[styles.emptyButtonText, { color: "#252642" }]}
                       >
                         Set my city
                       </Text>
@@ -2817,7 +2871,7 @@ function DiscoveryApp({
                     style={[styles.emptyButton, { backgroundColor: ACCENT }]}
                   >
                     <Text
-                      style={[styles.emptyButtonText, { color: "#331B1D" }]}
+                      style={[styles.emptyButtonText, { color: "#252642" }]}
                     >
                       Back to Daily 5
                     </Text>
@@ -2849,19 +2903,27 @@ function DiscoveryApp({
                     ? "Manage this profile"
                     : safetyPrompt === "hide"
                       ? "Hide this profile?"
-                      : "Block this member?"}
+                      : safetyPrompt === "report"
+                        ? "Report and block this member?"
+                        : "Block this member?"}
                 </Text>
                 <Text style={styles.safetyModalCopy}>
                   {safetyPrompt === "menu"
-                    ? "Choose how you want this profile to appear in Discovery."
+                    ? "Choose how to handle this profile. Reports are private."
                     : safetyPrompt === "hide"
                       ? "They’ll be removed from your recommendations. Hiding won’t affect existing likes or send a notification."
-                      : "They’ll be removed from Discovery, and neither account will receive new recommendations of the other. No notification is sent."}
+                      : safetyPrompt === "report"
+                        ? "Your report is private and will be reviewed by VEYRA safety staff. This member will also be blocked and removed from both accounts’ recommendations. They won’t be notified."
+                        : "They’ll be removed from Discovery, and neither account will receive new recommendations of the other. No notification is sent."}
                 </Text>
                 {safetyPrompt === "menu" ? (
                   <>
                     <Pressable
-                      onPress={() => setSafetyPrompt("hide")}
+                      accessibilityRole="button"
+                      onPress={() => {
+                        setSafetyError("");
+                        setSafetyPrompt("hide");
+                      }}
                       style={styles.safetyOption}
                     >
                       <Text style={styles.safetyOptionTitle}>
@@ -2872,7 +2934,11 @@ function DiscoveryApp({
                       </Text>
                     </Pressable>
                     <Pressable
-                      onPress={() => setSafetyPrompt("block")}
+                      accessibilityRole="button"
+                      onPress={() => {
+                        setSafetyError("");
+                        setSafetyPrompt("block");
+                      }}
                       style={styles.safetyOption}
                     >
                       <Text style={styles.safetyOptionTitle}>Block member</Text>
@@ -2880,9 +2946,51 @@ function DiscoveryApp({
                         Exclude both accounts from Discovery.
                       </Text>
                     </Pressable>
+                    <Pressable
+                      accessibilityRole="button"
+                      onPress={() => {
+                        setSafetyReportReason("inappropriate");
+                        setSafetyError("");
+                        setSafetyPrompt("report");
+                      }}
+                      style={styles.safetyOption}
+                    >
+                      <Text style={styles.safetyOptionTitle}>
+                        Report and block member
+                      </Text>
+                      <Text style={styles.safetyOptionCopy}>
+                        Send a private report to VEYRA safety staff.
+                      </Text>
+                    </Pressable>
                   </>
                 ) : (
                   <>
+                    {safetyPrompt === "report" ? (
+                      <ScrollView
+                        style={styles.safetyReasonList}
+                        showsVerticalScrollIndicator={false}
+                      >
+                        {SAFETY_REPORT_REASONS.map((reason) => (
+                          <Pressable
+                            key={reason.value}
+                            accessibilityRole="button"
+                            accessibilityState={{
+                              selected: safetyReportReason === reason.value,
+                            }}
+                            disabled={isUpdatingSafety}
+                            onPress={() => setSafetyReportReason(reason.value)}
+                            style={styles.safetyReasonOption}
+                          >
+                            <Text style={styles.safetyReasonIndicator}>
+                              {safetyReportReason === reason.value ? "●" : "○"}
+                            </Text>
+                            <Text style={styles.safetyOptionTitle}>
+                              {reason.label}
+                            </Text>
+                          </Pressable>
+                        ))}
+                      </ScrollView>
+                    ) : null}
                     {safetyError ? (
                       <Text
                         accessibilityRole="alert"
@@ -2905,7 +3013,9 @@ function DiscoveryApp({
                           ? "Saving…"
                           : safetyPrompt === "hide"
                             ? "Hide profile"
-                            : "Block member"}
+                            : safetyPrompt === "report"
+                              ? "Report and block"
+                              : "Block member"}
                       </Text>
                     </Pressable>
                   </>
@@ -2956,7 +3066,7 @@ function DiscoveryApp({
                       onPress={() => setSelectedLikeProfile(null)}
                       style={styles.profileDetailsClose}
                     >
-                      <X color="#FFF8F4" size={18} />
+                      <X color="#F2F1FF" size={18} />
                     </Pressable>
                   </View>
                   <ScrollView
@@ -2968,8 +3078,8 @@ function DiscoveryApp({
                       height={370}
                       accentColor={ACCENT}
                       surfaceColor="#33272C"
-                      borderColor="#59434A"
-                      textColor="#FFF8F4"
+                      borderColor="#454665"
+                      textColor="#F2F1FF"
                       placeholder={
                         <View style={styles.profileDetailsPhotoPlaceholder}>
                           <Text style={styles.profileDetailsPlaceholderMark}>
@@ -3782,7 +3892,7 @@ function DiscoveryApp({
                         loaderShown={false}
                       />
                     ) : (
-                      <RefreshCw color="#FAF7F4" size={16} />
+                      <RefreshCw color="#F2F1FF" size={16} />
                     )}
                   </Pressable>
                   <Pressable
@@ -3803,9 +3913,9 @@ function DiscoveryApp({
                     style={styles.notificationCloseButton}
                   >
                     {selectedNotificationId ? (
-                      <ChevronLeft color="#FAF7F4" size={18} />
+                      <ChevronLeft color="#F2F1FF" size={18} />
                     ) : (
-                      <X color="#FAF7F4" size={18} />
+                      <X color="#F2F1FF" size={18} />
                     )}
                   </Pressable>
                 </View>
@@ -4230,7 +4340,7 @@ function ActionButton({
       ]}
     >
       {Icon ? (
-        <Icon color="#331B1D" size={25} strokeWidth={2.2} />
+        <Icon color="#252642" size={25} strokeWidth={2.2} />
       ) : (
         <Text style={[styles.actionSymbol, styles[`${kind}Symbol`]]}>
           {label}
@@ -4530,8 +4640,8 @@ function ProfileTile({
                 ]}
               >
                 <Icon
-                  color={primary ? "#331B1D" : "#FFF8F4"}
-                  fill={primary && Icon === Heart ? "#331B1D" : "transparent"}
+                  color={primary ? "#252642" : "#F2F1FF"}
+                  fill={primary && Icon === Heart ? "#252642" : "transparent"}
                   size={18}
                   strokeWidth={2.2}
                 />
@@ -4658,7 +4768,7 @@ function formatRelativeTime(value: string, subject = "Viewed"): string {
 const styles = StyleSheet.create({
   safeArea: {
     flex: 1,
-    backgroundColor: "#171315",
+    backgroundColor: "#20213A",
   },
   app: {
     flex: 1,
@@ -4688,8 +4798,8 @@ const styles = StyleSheet.create({
     justifyContent: "center",
     borderRadius: 18,
     borderWidth: 1,
-    borderColor: "#3B3236",
-    backgroundColor: "#211B1E",
+    borderColor: "#454665",
+    backgroundColor: "#2B2C49",
   },
   notificationUnreadBadge: {
     position: "absolute",
@@ -4702,7 +4812,7 @@ const styles = StyleSheet.create({
     justifyContent: "center",
     borderRadius: 9,
     borderWidth: 1.5,
-    borderColor: "#211B1E",
+    borderColor: "#2B2C49",
     backgroundColor: ACCENT,
   },
   notificationUnreadBadgeText: {
@@ -4723,32 +4833,6 @@ const styles = StyleSheet.create({
     fontWeight: "800",
     letterSpacing: 3.2,
   },
-  locationButton: {
-    height: 36,
-    flexDirection: "row",
-    alignItems: "center",
-    paddingHorizontal: 11,
-    borderRadius: 18,
-    borderWidth: 1,
-    borderColor: "#3B3236",
-    backgroundColor: "#211B1E",
-  },
-  locationPin: {
-    color: ACCENT,
-    fontSize: 18,
-    marginRight: 5,
-  },
-  locationText: {
-    color: ACCENT,
-    fontSize: 12,
-    fontWeight: "600",
-  },
-  locationChevron: {
-    color: ACCENT,
-    fontSize: 14,
-    marginLeft: 7,
-    marginTop: -4,
-  },
   notificationPage: {
     position: "absolute",
     top: 0,
@@ -4756,7 +4840,7 @@ const styles = StyleSheet.create({
     bottom: 61,
     left: 0,
     flex: 1,
-    backgroundColor: "#FAF7F4",
+    backgroundColor: "#20213A",
   },
   notificationPageHeader: {
     minHeight: 112,
@@ -4764,9 +4848,9 @@ const styles = StyleSheet.create({
     paddingTop: 8,
     paddingBottom: 10,
     gap: 10,
-    backgroundColor: "#291D2A",
+    backgroundColor: "#2B2C49",
     borderBottomWidth: StyleSheet.hairlineWidth,
-    borderBottomColor: "#493A4A",
+    borderBottomColor: "#454665",
   },
   notificationHeaderTopline: {
     minHeight: 38,
@@ -4779,14 +4863,14 @@ const styles = StyleSheet.create({
     flex: 1,
   },
   notificationHeaderEyebrow: {
-    color: "#DDA8B8",
+    color: "#B7A9F2",
     fontSize: 9,
     fontWeight: "600",
     letterSpacing: 0.6,
     marginTop: 4,
   },
   notificationModalTitle: {
-    color: "#FAF7F4",
+    color: "#F2F1FF",
     fontSize: 19,
     fontWeight: "700",
   },
@@ -4815,7 +4899,7 @@ const styles = StyleSheet.create({
     justifyContent: "center",
   },
   notificationMarkAllText: {
-    color: "#DDA8B8",
+    color: "#B7A9F2",
     fontSize: 11,
     fontWeight: "700",
   },
@@ -4824,19 +4908,19 @@ const styles = StyleSheet.create({
     alignItems: "center",
     justifyContent: "center",
     borderRadius: 18,
-    backgroundColor: "#493A4A",
+    backgroundColor: "#454665",
     paddingHorizontal: 13,
   },
   notificationFilterChipSelected: {
-    backgroundColor: "#FAF7F4",
+    backgroundColor: "#CDD3FF",
   },
   notificationFilterChipText: {
-    color: "#E8DFE8",
+    color: "#F2F1FF",
     fontSize: 11,
     fontWeight: "500",
   },
   notificationFilterChipTextSelected: {
-    color: "#291D2A",
+    color: "#252642",
     fontWeight: "700",
   },
   notificationEmptyState: {
@@ -4852,7 +4936,7 @@ const styles = StyleSheet.create({
     paddingBottom: 28,
   },
   notificationDateGroup: {
-    color: "#766A75",
+    color: "#B8B9D2",
     fontSize: 11,
     fontWeight: "700",
     marginTop: 5,
@@ -4873,11 +4957,11 @@ const styles = StyleSheet.create({
   },
   notificationNotice: {
     borderRadius: 12,
-    backgroundColor: "#F3E4E5",
+    backgroundColor: "#363753",
     padding: 14,
   },
   notificationNoticeText: {
-    color: "#291D2A",
+    color: "#F2F1FF",
     fontSize: 12,
     lineHeight: 18,
   },
@@ -4888,7 +4972,7 @@ const styles = StyleSheet.create({
     marginTop: 8,
   },
   notificationPushNote: {
-    color: "#766A75",
+    color: "#B8B9D2",
     fontSize: 11,
     lineHeight: 17,
     paddingHorizontal: 2,
@@ -4897,9 +4981,6 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     alignItems: "flex-start",
     gap: 11,
-    borderBottomWidth: StyleSheet.hairlineWidth,
-    borderBottomColor: "#E7E0DB",
-    backgroundColor: "#FAF7F4",
     paddingVertical: 16,
   },
   notificationCardPressed: {
@@ -4911,7 +4992,7 @@ const styles = StyleSheet.create({
     alignItems: "center",
     justifyContent: "center",
     borderRadius: 15,
-    backgroundColor: "#F1DDE5",
+    backgroundColor: "#3B3C5C",
   },
   notificationCardContent: {
     flex: 1,
@@ -4925,7 +5006,7 @@ const styles = StyleSheet.create({
   },
   notificationCardTitle: {
     flex: 1,
-    color: "#291D2A",
+    color: "#F2F1FF",
     fontSize: 14,
     fontWeight: "700",
     lineHeight: 19,
@@ -4950,14 +5031,14 @@ const styles = StyleSheet.create({
     backgroundColor: "#43866A",
   },
   notificationReadDot: {
-    backgroundColor: "#766A75",
+    backgroundColor: "#B8B9D2",
   },
   notificationDetail: {
     flex: 1,
     borderRadius: 20,
     borderWidth: StyleSheet.hairlineWidth,
-    borderColor: "#E7E0DB",
-    backgroundColor: "#FFFFFF",
+    borderColor: "#454665",
+    backgroundColor: "#2B2C49",
     padding: 20,
   },
   notificationDetailTopline: {
@@ -4971,20 +5052,20 @@ const styles = StyleSheet.create({
     alignItems: "center",
     justifyContent: "center",
     borderRadius: 15,
-    backgroundColor: "#F1DDE5",
+    backgroundColor: "#3B3C5C",
   },
   notificationDetailSender: {
     flex: 1,
     gap: 3,
   },
   notificationDetailFromLabel: {
-    color: "#766A75",
+    color: "#B8B9D2",
     fontSize: 8,
     fontWeight: "800",
     letterSpacing: 1.3,
   },
   notificationDetailFrom: {
-    color: "#291D2A",
+    color: "#F2F1FF",
     fontSize: 12,
     fontWeight: "700",
   },
@@ -5000,33 +5081,33 @@ const styles = StyleSheet.create({
     backgroundColor: "#D9F0E2",
   },
   notificationReadStateMuted: {
-    backgroundColor: "#F0EAE7",
+    backgroundColor: "#363753",
   },
   notificationReadStateText: {
-    color: "#766A75",
+    color: "#B8B9D2",
     fontSize: 9,
     fontWeight: "700",
   },
   notificationDetailDivider: {
     height: StyleSheet.hairlineWidth,
-    backgroundColor: "#E7E0DB",
+    backgroundColor: "#454665",
     marginTop: 18,
     marginBottom: 18,
   },
   notificationDetailTitle: {
-    color: "#291D2A",
+    color: "#F2F1FF",
     fontSize: 21,
     fontWeight: "700",
     lineHeight: 28,
     letterSpacing: -0.3,
   },
   notificationDetailDate: {
-    color: "#766A75",
+    color: "#B8B9D2",
     fontSize: 11,
     marginTop: 7,
   },
   notificationDetailBody: {
-    color: "#493A4A",
+    color: "#B8B9D2",
     fontSize: 14,
     lineHeight: 24,
     marginTop: 22,
@@ -5038,25 +5119,25 @@ const styles = StyleSheet.create({
     gap: 9,
     borderRadius: 13,
     borderWidth: StyleSheet.hairlineWidth,
-    borderColor: "#DDA8B8",
-    backgroundColor: "#FAF7F4",
+    borderColor: "#B7A9F2",
+    backgroundColor: "#2B2C49",
     marginTop: 24,
     paddingHorizontal: 13,
   },
   notificationDetailLinkText: {
     flex: 1,
-    color: "#8F4261",
+    color: "#B7A9F2",
     fontSize: 12,
     fontWeight: "700",
   },
   notificationCardBody: {
-    color: "#766A75",
+    color: "#B8B9D2",
     fontSize: 11,
     lineHeight: 17,
     marginTop: 5,
   },
   notificationCardDate: {
-    color: "#A49AA3",
+    color: "#8E91B0",
     fontSize: 9,
     marginTop: 5,
   },
@@ -5066,16 +5147,16 @@ const styles = StyleSheet.create({
     alignItems: "center",
     justifyContent: "center",
     borderRadius: 27,
-    backgroundColor: "#F1DDE5",
+    backgroundColor: "#3B3C5C",
   },
   notificationEmptyTitle: {
-    color: "#291D2A",
+    color: "#F2F1FF",
     fontSize: 15,
     fontWeight: "700",
     marginTop: 14,
   },
   notificationEmptyCopy: {
-    color: "#766A75",
+    color: "#B8B9D2",
     fontSize: 12,
     lineHeight: 18,
     textAlign: "center",
@@ -5128,13 +5209,24 @@ const styles = StyleSheet.create({
   discoveryModeButton: {
     flex: 1,
     minHeight: 38,
+    flexDirection: "row",
     alignItems: "center",
     justifyContent: "center",
+    gap: 4,
     borderRadius: 15,
+  },
+  discoveryModeButtonLocked: {
+    opacity: 0.72,
   },
   discoveryModeText: {
     fontSize: 11,
     fontWeight: "700",
+  },
+  discoveryModeLockedHint: {
+    marginBottom: 8,
+    fontSize: 11,
+    lineHeight: 16,
+    textAlign: "center",
   },
   sectionHeading: {
     minHeight: 64,
@@ -5164,7 +5256,7 @@ const styles = StyleSheet.create({
     letterSpacing: 0.1,
   },
   heading: {
-    color: "#FFF8F4",
+    color: "#F2F1FF",
     fontSize: 25,
     fontWeight: "700",
     letterSpacing: -0.5,
@@ -5173,15 +5265,15 @@ const styles = StyleSheet.create({
     borderRadius: 14,
     paddingHorizontal: 11,
     paddingVertical: 7,
-    backgroundColor: "#2A2124",
+    backgroundColor: "#363753",
   },
   dailyCountText: {
-    color: "#E9CDC4",
+    color: "#CDD3FF",
     fontSize: 10,
     fontWeight: "600",
   },
   countdownText: {
-    color: "#B8AEB2",
+    color: "#B8B9D2",
     fontSize: 9,
     fontWeight: "600",
   },
@@ -5205,7 +5297,7 @@ const styles = StyleSheet.create({
     justifyContent: "center",
     paddingHorizontal: 10,
     borderWidth: 1,
-    borderColor: "#59494E",
+    borderColor: "#454665",
     borderRadius: 14,
   },
   filterChipActive: {
@@ -5213,12 +5305,12 @@ const styles = StyleSheet.create({
     backgroundColor: ACCENT,
   },
   filterChipText: {
-    color: "#B8AEB2",
+    color: "#B8B9D2",
     fontSize: 9,
     fontWeight: "600",
   },
   filterChipTextActive: {
-    color: "#331B1D",
+    color: brandColors.ink,
   },
   exploreInvitation: {
     width: "100%",
@@ -5226,10 +5318,10 @@ const styles = StyleSheet.create({
     paddingTop: 20,
     marginTop: 26,
     borderTopWidth: StyleSheet.hairlineWidth,
-    borderTopColor: "#59494E",
+    borderTopColor: "#454665",
   },
   exploreInvitationTitle: {
-    color: "#FFF8F4",
+    color: "#F2F1FF",
     fontSize: 14,
     fontWeight: "700",
     textAlign: "center",
@@ -5250,10 +5342,10 @@ const styles = StyleSheet.create({
     paddingVertical: 8,
     marginTop: 10,
     borderRadius: 12,
-    backgroundColor: "#34292D",
+    backgroundColor: "#363753",
   },
   dailyRefreshText: {
-    color: "#E9CDC4",
+    color: "#CDD3FF",
     fontSize: 11,
     fontWeight: "600",
   },
@@ -5268,7 +5360,7 @@ const styles = StyleSheet.create({
     paddingVertical: 6,
   },
   dailyRefreshButtonText: {
-    color: "#FFF8F4",
+    color: "#F2F1FF",
     fontSize: 10,
     fontWeight: "700",
   },
@@ -5283,7 +5375,7 @@ const styles = StyleSheet.create({
     flex: 1,
     minHeight: 300,
     borderRadius: 25,
-    backgroundColor: "#34292D",
+    backgroundColor: "#363753",
     shadowColor: "#000",
     shadowOffset: { width: 0, height: 12 },
     shadowOpacity: 0.28,
@@ -5359,7 +5451,7 @@ const styles = StyleSheet.create({
     fontWeight: "800",
   },
   likedBackBadgeText: {
-    color: "#FFF8F4",
+    color: "#F2F1FF",
     fontSize: 10,
     fontWeight: "800",
     letterSpacing: 0.8,
@@ -5371,7 +5463,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: 12,
   },
   likedBackNoticeText: {
-    color: "#D9C5C6",
+    color: "#B8B9D2",
     fontSize: 11,
     fontWeight: "600",
     textAlign: "center",
@@ -5386,7 +5478,7 @@ const styles = StyleSheet.create({
     color: "#FFFFFF",
   },
   swipeFeedbackLabel: {
-    color: "#FFF8F4",
+    color: "#F2F1FF",
     fontSize: 10,
     fontWeight: "800",
     letterSpacing: 1.2,
@@ -5396,7 +5488,7 @@ const styles = StyleSheet.create({
     justifyContent: "space-between",
     overflow: "hidden",
     borderRadius: 25,
-    backgroundColor: "#4B383D",
+    backgroundColor: "#454665",
   },
   profileImageCorners: {
     borderRadius: 25,
@@ -5404,16 +5496,16 @@ const styles = StyleSheet.create({
   photoPlaceholder: {
     alignItems: "center",
     justifyContent: "center",
-    backgroundColor: "#4B383D",
+    backgroundColor: "#454665",
   },
   photoPlaceholderMark: {
-    color: "#D5A49A",
+    color: "#B7A9F2",
     fontSize: 64,
     fontWeight: "300",
     letterSpacing: 4,
   },
   photoPlaceholderLabel: {
-    color: "#D9C5C6",
+    color: "#B8B9D2",
     fontSize: 9,
     fontWeight: "700",
     letterSpacing: 2,
@@ -5448,7 +5540,7 @@ const styles = StyleSheet.create({
     backgroundColor: "rgba(28, 22, 24, 0.68)",
   },
   intentText: {
-    color: "#FFF8F4",
+    color: "#F2F1FF",
     fontSize: 8,
     fontWeight: "700",
     letterSpacing: 1,
@@ -5463,7 +5555,7 @@ const styles = StyleSheet.create({
     backgroundColor: "rgba(28, 22, 24, 0.68)",
   },
   distanceText: {
-    color: "#FFF8F4",
+    color: "#F2F1FF",
     fontSize: 10,
     fontWeight: "600",
     flexShrink: 1,
@@ -5517,7 +5609,7 @@ const styles = StyleSheet.create({
     backgroundColor: "rgba(28, 22, 24, 0.65)",
   },
   viewDetailsText: {
-    color: "#FFF8F4",
+    color: "#F2F1FF",
     fontSize: 10,
     fontWeight: "700",
   },
@@ -5538,7 +5630,7 @@ const styles = StyleSheet.create({
     fontWeight: "800",
   },
   compatibilityTitle: {
-    color: "#FFF8F4",
+    color: "#F2F1FF",
     fontSize: 10,
     fontWeight: "700",
   },
@@ -5548,12 +5640,12 @@ const styles = StyleSheet.create({
     marginTop: 2,
   },
   compatibilityUnavailable: {
-    color: "#D9C5C6",
+    color: "#B8B9D2",
     fontSize: 10,
     marginTop: 8,
   },
   compatibilityArrow: {
-    color: "#FFF8F4",
+    color: "#F2F1FF",
     fontSize: 20,
   },
   nameLine: {
@@ -5590,7 +5682,7 @@ const styles = StyleSheet.create({
     flexShrink: 0,
   },
   occupationText: {
-    color: "#F1D2C9",
+    color: "#CDD3FF",
     fontSize: 13,
     fontWeight: "600",
     marginTop: 2,
@@ -5616,7 +5708,7 @@ const styles = StyleSheet.create({
     backgroundColor: "rgba(255, 248, 244, 0.16)",
   },
   interestText: {
-    color: "#FFF8F4",
+    color: "#F2F1FF",
     fontSize: 10,
     fontWeight: "600",
   },
@@ -5635,7 +5727,7 @@ const styles = StyleSheet.create({
   },
   photoDotActive: {
     width: 16,
-    backgroundColor: "#FFF8F4",
+    backgroundColor: "#F2F1FF",
   },
   actionsArea: {
     alignItems: "center",
@@ -5730,14 +5822,15 @@ const styles = StyleSheet.create({
   safetyModal: {
     width: "100%",
     maxWidth: 420,
+    maxHeight: "90%",
     padding: 22,
     borderWidth: 1,
     borderColor: "#493A3F",
     borderRadius: 22,
-    backgroundColor: "#211B1E",
+    backgroundColor: "#2B2C49",
   },
   safetyModalTitle: {
-    color: "#FFF8F4",
+    color: "#F2F1FF",
     fontSize: 19,
     fontWeight: "700",
   },
@@ -5754,7 +5847,7 @@ const styles = StyleSheet.create({
     borderTopColor: "#493A3F",
   },
   safetyOptionTitle: {
-    color: "#FFF8F4",
+    color: "#F2F1FF",
     fontSize: 14,
     fontWeight: "700",
   },
@@ -5763,6 +5856,31 @@ const styles = StyleSheet.create({
     fontSize: 11,
     marginTop: 4,
   },
+  safetyReasonList: {
+    maxHeight: 240,
+    marginBottom: 8,
+  },
+  safetyReasonOption: {
+    minHeight: 44,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 10,
+    borderTopWidth: StyleSheet.hairlineWidth,
+    borderTopColor: "#493A3F",
+  },
+  safetyReasonIndicator: {
+    width: 18,
+    color: ACCENT,
+    fontSize: 14,
+    textAlign: "center",
+  },
+  safetyNotice: {
+    marginBottom: 8,
+    color: "#B9E4C1",
+    fontSize: 11,
+    lineHeight: 16,
+    textAlign: "center",
+  },
   safetyConfirmButton: {
     alignItems: "center",
     paddingVertical: 13,
@@ -5770,7 +5888,7 @@ const styles = StyleSheet.create({
     backgroundColor: ACCENT,
   },
   safetyConfirmText: {
-    color: "#331B1D",
+    color: "#252642",
     fontSize: 13,
     fontWeight: "700",
   },
@@ -5780,7 +5898,7 @@ const styles = StyleSheet.create({
     marginTop: 5,
   },
   safetyCancelText: {
-    color: "#F1D2C9",
+    color: "#CDD3FF",
     fontSize: 12,
     fontWeight: "600",
   },
@@ -5792,7 +5910,7 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: "#493A3F",
     borderRadius: 22,
-    backgroundColor: "#211B1E",
+    backgroundColor: "#2B2C49",
   },
   profileDetailsSheet: {
     width: "100%",
@@ -5800,11 +5918,11 @@ const styles = StyleSheet.create({
     height: "94%",
     overflow: "hidden",
     borderWidth: 1,
-    borderColor: "#59434A",
+    borderColor: "#454665",
     borderBottomWidth: 0,
     borderTopLeftRadius: 30,
     borderTopRightRadius: 30,
-    backgroundColor: "#20191D",
+    backgroundColor: "#2B2C49",
   },
   profileDetailsTopBar: {
     height: 54,
@@ -5818,10 +5936,10 @@ const styles = StyleSheet.create({
     width: 38,
     height: 4,
     borderRadius: 2,
-    backgroundColor: "#6A585E",
+    backgroundColor: "#64668A",
   },
   profileDetailsTopTitle: {
-    color: "#B8A7AC",
+    color: "#B8B9D2",
     fontSize: 9,
     fontWeight: "800",
     letterSpacing: 1.8,
@@ -5861,14 +5979,14 @@ const styles = StyleSheet.create({
     gap: 8,
   },
   profileDetailsName: {
-    color: "#FFF8F4",
+    color: "#F2F1FF",
     fontSize: 27,
     fontWeight: "800",
     letterSpacing: -0.7,
     flexShrink: 1,
   },
   profileDetailsLocation: {
-    color: "#E8DAD8",
+    color: "#B8B9D2",
     fontSize: 12,
     fontWeight: "500",
     marginTop: 7,
@@ -5877,16 +5995,16 @@ const styles = StyleSheet.create({
     flex: 1,
     alignItems: "center",
     justifyContent: "center",
-    backgroundColor: "#34292D",
+    backgroundColor: "#363753",
   },
   profileDetailsPlaceholderMark: {
-    color: "#D5A49A",
+    color: "#B7A9F2",
     fontSize: 72,
     fontWeight: "300",
     letterSpacing: 5,
   },
   profileDetailsPlaceholderLabel: {
-    color: "#D9C5C6",
+    color: "#B8B9D2",
     fontSize: 9,
     fontWeight: "700",
     letterSpacing: 1.8,
@@ -5919,7 +6037,7 @@ const styles = StyleSheet.create({
     backgroundColor: "#302327",
   },
   likeProfileCompatibilityScore: {
-    color: "#FFF8F4",
+    color: "#F2F1FF",
     fontSize: 16,
     fontWeight: "800",
     marginTop: 3,
@@ -5934,7 +6052,7 @@ const styles = StyleSheet.create({
     backgroundColor: "#292126",
   },
   profileDetailsOccupation: {
-    color: "#FFF8F4",
+    color: "#F2F1FF",
     fontSize: 15,
     fontWeight: "600",
   },
@@ -5952,7 +6070,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: 12,
     paddingVertical: 7,
     borderWidth: 1,
-    borderColor: "#59494E",
+    borderColor: "#454665",
     borderRadius: 16,
     backgroundColor: "#30262A",
   },
@@ -5971,7 +6089,7 @@ const styles = StyleSheet.create({
     letterSpacing: 1.3,
   },
   profileDetailsCompatibilityArrow: {
-    color: "#FFF8F4",
+    color: "#F2F1FF",
     fontSize: 25,
     marginLeft: 10,
   },
@@ -5981,7 +6099,7 @@ const styles = StyleSheet.create({
     paddingBottom: 20,
     borderTopWidth: StyleSheet.hairlineWidth,
     borderTopColor: "#493A3F",
-    backgroundColor: "#20191D",
+    backgroundColor: "#2B2C49",
   },
   profileDetailsDoneButton: {
     minHeight: 48,
@@ -5991,7 +6109,7 @@ const styles = StyleSheet.create({
     backgroundColor: ACCENT,
   },
   profileDetailsDoneText: {
-    color: "#331B1D",
+    color: "#252642",
     fontSize: 14,
     fontWeight: "800",
   },
@@ -6006,11 +6124,11 @@ const styles = StyleSheet.create({
     alignItems: "center",
     justifyContent: "center",
     borderWidth: 1,
-    borderColor: "#59494E",
+    borderColor: "#454665",
     borderRadius: 22,
   },
   receivedLikePassText: {
-    color: "#E9CDC4",
+    color: "#CDD3FF",
     fontSize: 13,
     fontWeight: "700",
   },
@@ -6023,7 +6141,7 @@ const styles = StyleSheet.create({
     backgroundColor: ACCENT,
   },
   receivedLikeBackText: {
-    color: "#331B1D",
+    color: "#252642",
     fontSize: 13,
     fontWeight: "700",
   },
@@ -6034,7 +6152,7 @@ const styles = StyleSheet.create({
     letterSpacing: 1.8,
   },
   compatibilityModalTitle: {
-    color: "#FFF8F4",
+    color: "#F2F1FF",
     fontSize: 21,
     fontWeight: "700",
     marginTop: 5,
@@ -6085,7 +6203,7 @@ const styles = StyleSheet.create({
     gap: 8,
   },
   compatibilityDimensionName: {
-    color: "#FFF8F4",
+    color: "#F2F1FF",
     fontSize: 12,
     fontWeight: "600",
   },
@@ -6112,7 +6230,7 @@ const styles = StyleSheet.create({
     fontSize: 20,
   },
   likeSymbol: {
-    color: "#331B1D",
+    color: "#252642",
     fontSize: 25,
     marginTop: 2,
   },
@@ -6166,7 +6284,7 @@ const styles = StyleSheet.create({
     backgroundColor: ACCENT,
   },
   tabCountText: {
-    color: "#331B1D",
+    color: "#252642",
     fontSize: 8,
     fontWeight: "800",
   },
@@ -6186,7 +6304,7 @@ const styles = StyleSheet.create({
     padding: 4,
     marginTop: 16,
     borderRadius: 18,
-    backgroundColor: "#2A2124",
+    backgroundColor: "#363753",
   },
   likesSectionButton: {
     flex: 1,
@@ -6204,7 +6322,7 @@ const styles = StyleSheet.create({
     fontWeight: "700",
   },
   likesSectionTextActive: {
-    color: "#331B1D",
+    color: "#252642",
   },
   likesDirectionTabs: {
     flexDirection: "row",
@@ -6216,7 +6334,7 @@ const styles = StyleSheet.create({
     justifyContent: "center",
     paddingHorizontal: 9,
     borderRadius: 14,
-    backgroundColor: "#2A2124",
+    backgroundColor: "#363753",
   },
   likesDirectionButtonActive: {
     backgroundColor: "#49383D",
@@ -6227,7 +6345,7 @@ const styles = StyleSheet.create({
     fontWeight: "700",
   },
   likesDirectionTextActive: {
-    color: "#FFF8F4",
+    color: "#F2F1FF",
   },
   visitorFilterTabs: {
     flexDirection: "row",
@@ -6238,7 +6356,7 @@ const styles = StyleSheet.create({
     justifyContent: "center",
     paddingHorizontal: 11,
     borderRadius: 14,
-    backgroundColor: "#2A2124",
+    backgroundColor: "#363753",
   },
   visitorFilterButtonActive: {
     backgroundColor: "#49383D",
@@ -6249,7 +6367,7 @@ const styles = StyleSheet.create({
     fontWeight: "700",
   },
   visitorFilterTextActive: {
-    color: "#FFF8F4",
+    color: "#F2F1FF",
   },
   visitorControls: {
     flexDirection: "row",
@@ -6266,7 +6384,7 @@ const styles = StyleSheet.create({
     gap: 5,
     paddingHorizontal: 10,
     borderRadius: 15,
-    backgroundColor: "#2A2124",
+    backgroundColor: "#363753",
   },
   visitorPrivacyText: {
     color: ACCENT,
@@ -6353,7 +6471,7 @@ const styles = StyleSheet.create({
     right: 8,
   },
   profileTileNewText: {
-    color: "#331B1D",
+    color: "#252642",
     fontSize: 10,
     fontWeight: "800",
   },
@@ -6372,7 +6490,7 @@ const styles = StyleSheet.create({
   },
   profileTileName: {
     flexShrink: 1,
-    color: "#FFF8F4",
+    color: "#F2F1FF",
     fontSize: 12,
     fontWeight: "800",
   },
@@ -6419,7 +6537,7 @@ const styles = StyleSheet.create({
   },
   likesSectionHeading: {
     flexShrink: 1,
-    color: "#FFF8F4",
+    color: "#F2F1FF",
     fontSize: 13,
     fontWeight: "700",
   },
@@ -6440,7 +6558,7 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: "#493A3F",
     borderRadius: 18,
-    backgroundColor: "#211B1E",
+    backgroundColor: "#2B2C49",
   },
   receivedLikeProfile: {
     flexDirection: "row",
@@ -6453,7 +6571,7 @@ const styles = StyleSheet.create({
     backgroundColor: "#3A3034",
   },
   receivedLikeBio: {
-    color: "#B8AEB2",
+    color: "#B8B9D2",
     fontSize: 10,
     lineHeight: 14,
     marginTop: 4,
@@ -6474,7 +6592,7 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: "#493A3F",
     borderRadius: 20,
-    backgroundColor: "#211B1E",
+    backgroundColor: "#2B2C49",
     marginTop: 24,
   },
   chemistrySpark: {
@@ -6482,7 +6600,7 @@ const styles = StyleSheet.create({
     fontSize: 24,
   },
   chemistryTitle: {
-    color: "#FFF8F4",
+    color: "#F2F1FF",
     fontSize: 17,
     fontWeight: "700",
     marginTop: 13,
@@ -6499,7 +6617,7 @@ const styles = StyleSheet.create({
     marginVertical: 18,
   },
   chemistryLabel: {
-    color: "#E98B78",
+    color: "#B7A6F2",
     fontSize: 9,
     fontWeight: "700",
     letterSpacing: 1.4,
@@ -6532,7 +6650,7 @@ const styles = StyleSheet.create({
     marginLeft: 13,
   },
   personRowName: {
-    color: "#FFF8F4",
+    color: "#F2F1FF",
     fontSize: 15,
     fontWeight: "700",
   },
@@ -6565,14 +6683,14 @@ const styles = StyleSheet.create({
     alignItems: "center",
     justifyContent: "center",
     borderRadius: 37,
-    backgroundColor: "#2A2124",
+    backgroundColor: "#363753",
   },
   emptySymbol: {
     color: ACCENT,
     fontSize: 34,
   },
   emptyTitle: {
-    color: "#FFF8F4",
+    color: "#F2F1FF",
     fontSize: 20,
     fontWeight: "700",
     marginTop: 20,
@@ -6602,7 +6720,7 @@ const styles = StyleSheet.create({
 const gateStyles = StyleSheet.create({
   screen: {
     flex: 1,
-    backgroundColor: "#171315",
+    backgroundColor: "#20213A",
   },
   centered: {
     flex: 1,
@@ -6611,14 +6729,14 @@ const gateStyles = StyleSheet.create({
     paddingHorizontal: 28,
   },
   wordmark: {
-    color: "#FFF8F4",
+    color: "#F2F1FF",
     fontSize: 20,
     fontWeight: "800",
     letterSpacing: 4.5,
     marginBottom: 22,
   },
   errorTitle: {
-    color: "#FFF8F4",
+    color: "#F2F1FF",
     fontSize: 20,
     fontWeight: "700",
     textAlign: "center",
@@ -6640,7 +6758,7 @@ const gateStyles = StyleSheet.create({
     backgroundColor: ACCENT,
   },
   retryText: {
-    color: "#331B1D",
+    color: "#252642",
     fontSize: 12,
     fontWeight: "700",
   },

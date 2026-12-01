@@ -1,6 +1,7 @@
 import { randomUUID } from "expo-crypto";
 import { File } from "expo-file-system";
 import * as LegacyFileSystem from "expo-file-system/legacy";
+import AsyncStorage from "@react-native-async-storage/async-storage";
 import { Platform } from "react-native";
 import { readLocalFile } from "../lib/localFile";
 import { supabaseClient } from "../lib/supabaseClient";
@@ -13,6 +14,10 @@ const SIGNED_URL_LIFETIME_SECONDS = 60 * 60;
 const MAX_IMAGE_SIZE_BYTES = 10 * 1024 * 1024;
 const MAX_VIDEO_SIZE_BYTES = 25 * 1024 * 1024;
 const MAX_AUDIO_SIZE_BYTES = 10 * 1024 * 1024;
+const CHAT_CACHE_KEY_PREFIX = "veyra:chat-cache:v1:";
+const MAX_CACHED_MESSAGES_PER_CONVERSATION = 100;
+const MAX_LOCKED_SESSION_CACHE_CONVERSATIONS = 20;
+const LOCKED_CHAT_CACHE_TTL_MS = 15 * 60 * 1000;
 
 export type ChatAttachmentKind = "image" | "video" | "audio";
 export type ChatAttachment = {
@@ -100,6 +105,11 @@ export type ChatFeed = {
   cleanupWarning: string | null;
 };
 
+const sessionLockedMessageCache = new Map<
+  string,
+  { messages: ChatMessage[]; expiresAt: number }
+>();
+
 export async function getChatFeed(): Promise<ChatFeed> {
   const { data, error } = await getClient().functions.invoke<unknown>(
     "daily-discovery",
@@ -137,6 +147,315 @@ export async function getChatFeed(): Promise<ChatFeed> {
     cleanupWarning:
       typeof data.cleanup_warning === "string" ? data.cleanup_warning : null,
   };
+}
+
+export async function getCachedChatFeed(
+  userId: string,
+): Promise<ChatFeed | null> {
+  const cached = await readChatCache(userId, "feed");
+  if (!cached) return null;
+  if (!isChatFeedCache(cached.value)) {
+    throw new Error("Saved conversations cache is invalid.");
+  }
+  return cached.value;
+}
+
+export async function saveChatFeedCache(
+  userId: string,
+  feed: ChatFeed,
+): Promise<void> {
+  const conversations = feed.conversations
+    .filter((conversation) => conversation.lockedAt === null)
+    .map((conversation) => ({
+      ...conversation,
+      lastMessage:
+        conversation.lastMessage?.viewOnce === true ||
+        conversation.lastMessage?.attachments.some(
+          (attachment) => attachment.viewOnce,
+        )
+          ? null
+          : conversation.lastMessage,
+    }));
+  const cachedFeed: ChatFeed = {
+    ...feed,
+    conversations,
+    cleanupWarning: null,
+  };
+  await writeChatCache(userId, "feed", cachedFeed);
+
+  const retainedConversationIds = new Set(
+    conversations.map((conversation) => conversation.id),
+  );
+  const messagePrefix = getChatCacheKey(userId, "messages:");
+  const staleMessageKeys = (await AsyncStorage.getAllKeys()).filter((key) => {
+    if (!key.startsWith(messagePrefix)) return false;
+    const conversationId = decodeURIComponent(key.slice(messagePrefix.length));
+    return !retainedConversationIds.has(conversationId);
+  });
+  if (staleMessageKeys.length > 0) {
+    await AsyncStorage.multiRemove(staleMessageKeys);
+  }
+}
+
+export async function getCachedConversationMessages(
+  userId: string,
+  conversationId: string,
+): Promise<ChatMessage[] | null> {
+  const cached = await readChatCache(
+    userId,
+    `messages:${encodeURIComponent(conversationId)}`,
+  );
+  if (!cached) return null;
+  if (!isChatMessageArray(cached.value)) {
+    throw new Error("Saved conversation messages cache is invalid.");
+  }
+  return cached.value;
+}
+
+export async function saveConversationMessagesCache(
+  userId: string,
+  conversationId: string,
+  messages: ChatMessage[],
+): Promise<void> {
+  const cacheableMessages = messages
+    .filter(
+      (message) =>
+        !message.viewOnce &&
+        !message.attachments.some((attachment) => attachment.viewOnce),
+    )
+    .slice(-MAX_CACHED_MESSAGES_PER_CONVERSATION);
+  await writeChatCache(
+    userId,
+    `messages:${encodeURIComponent(conversationId)}`,
+    cacheableMessages,
+  );
+}
+
+export async function removeCachedConversationMessages(
+  userId: string,
+  conversationId: string,
+): Promise<void> {
+  await AsyncStorage.removeItem(
+    getChatCacheKey(userId, `messages:${encodeURIComponent(conversationId)}`),
+  );
+}
+
+export function getSessionCachedLockedMessages(
+  userId: string,
+  conversationId: string,
+): ChatMessage[] | null {
+  const key = getSessionLockedCacheKey(userId, conversationId);
+  const cached = sessionLockedMessageCache.get(key);
+  if (!cached) return null;
+  if (cached.expiresAt <= Date.now()) {
+    sessionLockedMessageCache.delete(key);
+    return null;
+  }
+  return cached.messages;
+}
+
+export function saveSessionLockedMessagesCache(
+  userId: string,
+  conversationId: string,
+  messages: ChatMessage[],
+): void {
+  const cacheableMessages = messages
+    .filter(
+      (message) =>
+        !message.viewOnce &&
+        !message.attachments.some((attachment) => attachment.viewOnce),
+    )
+    .slice(-MAX_CACHED_MESSAGES_PER_CONVERSATION);
+  const key = getSessionLockedCacheKey(userId, conversationId);
+  sessionLockedMessageCache.delete(key);
+  while (
+    sessionLockedMessageCache.size >= MAX_LOCKED_SESSION_CACHE_CONVERSATIONS
+  ) {
+    const oldestKey = sessionLockedMessageCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    sessionLockedMessageCache.delete(oldestKey);
+  }
+  sessionLockedMessageCache.set(key, {
+    messages: cacheableMessages,
+    expiresAt: Date.now() + LOCKED_CHAT_CACHE_TTL_MS,
+  });
+}
+
+export function removeSessionLockedMessagesCache(
+  userId: string,
+  conversationId: string,
+): void {
+  sessionLockedMessageCache.delete(
+    getSessionLockedCacheKey(userId, conversationId),
+  );
+}
+
+export function clearSessionLockedMessagesCache(userId?: string): void {
+  if (userId === undefined) {
+    sessionLockedMessageCache.clear();
+    return;
+  }
+  const prefix = `${encodeURIComponent(userId)}:`;
+  for (const key of sessionLockedMessageCache.keys()) {
+    if (key.startsWith(prefix)) sessionLockedMessageCache.delete(key);
+  }
+}
+
+export async function removeChatCache(userId: string): Promise<void> {
+  clearSessionLockedMessagesCache(userId);
+  const prefix = getChatCacheKey(userId, "");
+  const keys = (await AsyncStorage.getAllKeys()).filter((key) =>
+    key.startsWith(prefix),
+  );
+  if (keys.length > 0) await AsyncStorage.multiRemove(keys);
+}
+
+async function readChatCache(
+  userId: string,
+  key: string,
+): Promise<{ value: unknown; cachedAt: number } | null> {
+  const stored = await AsyncStorage.getItem(getChatCacheKey(userId, key));
+  if (stored === null) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(stored);
+  } catch (cause) {
+    throw new Error("Saved chat cache could not be read.", { cause });
+  }
+  if (
+    !isRecord(parsed) ||
+    typeof parsed.cachedAt !== "number" ||
+    !("value" in parsed)
+  ) {
+    throw new Error("Saved chat cache is invalid.");
+  }
+  return { value: parsed.value, cachedAt: parsed.cachedAt };
+}
+
+async function writeChatCache(
+  userId: string,
+  key: string,
+  value: unknown,
+): Promise<void> {
+  await AsyncStorage.setItem(
+    getChatCacheKey(userId, key),
+    JSON.stringify({ value, cachedAt: Date.now() }),
+  );
+}
+
+function getChatCacheKey(userId: string, key: string): string {
+  return `${CHAT_CACHE_KEY_PREFIX}${encodeURIComponent(userId)}:${key}`;
+}
+
+function getSessionLockedCacheKey(
+  userId: string,
+  conversationId: string,
+): string {
+  return `${encodeURIComponent(userId)}:${encodeURIComponent(conversationId)}`;
+}
+
+function isChatFeedCache(value: unknown): value is ChatFeed {
+  return (
+    isRecord(value) &&
+    Array.isArray(value.conversations) &&
+    value.conversations.every(isChatConversationCache) &&
+    Array.isArray(value.newMatches) &&
+    value.newMatches.every(isNewChatMatchCache) &&
+    (value.cleanupWarning === null || typeof value.cleanupWarning === "string")
+  );
+}
+
+function isChatConversationCache(value: unknown): value is ChatConversation {
+  return (
+    isRecord(value) &&
+    typeof value.id === "string" &&
+    typeof value.matchId === "string" &&
+    isChatPersonCache(value.person) &&
+    (value.lastMessage === null || isChatMessageCache(value.lastMessage)) &&
+    Number.isInteger(value.unreadCount) &&
+    (value.archivedAt === null || typeof value.archivedAt === "string") &&
+    (value.lockedAt === null || typeof value.lockedAt === "string") &&
+    typeof value.createdAt === "string" &&
+    typeof value.updatedAt === "string"
+  );
+}
+
+function isNewChatMatchCache(value: unknown): value is NewChatMatch {
+  return (
+    isRecord(value) &&
+    typeof value.conversationId === "string" &&
+    typeof value.matchId === "string" &&
+    isChatPersonCache(value.person) &&
+    typeof value.createdAt === "string"
+  );
+}
+
+function isChatPersonCache(value: unknown): value is ChatPerson {
+  return (
+    isRecord(value) &&
+    typeof value.id === "string" &&
+    typeof value.name === "string" &&
+    (value.age === null || typeof value.age === "number") &&
+    (value.city === null || typeof value.city === "string") &&
+    (value.image === null || typeof value.image === "string") &&
+    isStringArray(value.photos) &&
+    typeof value.identityVerified === "boolean" &&
+    typeof value.bio === "string" &&
+    typeof value.occupation === "string" &&
+    isStringArray(value.interests) &&
+    isStringArray(value.intentions)
+  );
+}
+
+function isChatMessageArray(value: unknown): value is ChatMessage[] {
+  return Array.isArray(value) && value.every(isChatMessageCache);
+}
+
+function isChatMessageCache(value: unknown): value is ChatMessage {
+  return (
+    isRecord(value) &&
+    typeof value.id === "string" &&
+    typeof value.senderId === "string" &&
+    typeof value.body === "string" &&
+    (value.hasCaption === undefined || typeof value.hasCaption === "boolean") &&
+    (value.replyQuote === null || typeof value.replyQuote === "string") &&
+    Array.isArray(value.reactions) &&
+    value.reactions.every(isChatReactionCache) &&
+    (value.attachment === null || isChatAttachmentCache(value.attachment)) &&
+    Array.isArray(value.attachments) &&
+    value.attachments.every(isChatAttachmentCache) &&
+    typeof value.deletedForEveryone === "boolean" &&
+    typeof value.viewOnce === "boolean" &&
+    (value.viewOnceOpenedAt === null ||
+      typeof value.viewOnceOpenedAt === "string") &&
+    (value.viewOnceExpiresAt === null ||
+      typeof value.viewOnceExpiresAt === "string") &&
+    typeof value.createdAt === "string" &&
+    (value.readAt === null || typeof value.readAt === "string")
+  );
+}
+
+function isChatReactionCache(value: unknown): value is ChatMessageReaction {
+  return (
+    isRecord(value) &&
+    ["heart", "laugh", "wow", "celebrate", "support"].includes(
+      String(value.value),
+    ) &&
+    Number.isInteger(value.count) &&
+    (value.count as number) >= 0 &&
+    typeof value.reactedByMe === "boolean"
+  );
+}
+
+function isChatAttachmentCache(value: unknown): value is ChatAttachment {
+  return (
+    isRecord(value) &&
+    isChatAttachmentKind(value.kind) &&
+    typeof value.path === "string" &&
+    typeof value.url === "string" &&
+    (value.caption === undefined || typeof value.caption === "string") &&
+    (value.viewOnce === undefined || typeof value.viewOnce === "boolean")
+  );
 }
 
 export async function getChatLockPinConfigured(): Promise<boolean> {

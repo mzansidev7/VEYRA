@@ -193,6 +193,11 @@ export function OnboardingFlow({
       }
       return;
     }
+    if (step === "preferences" && profileToSave.profile.photos.length === 0) {
+      setError("Add at least one profile photo before finishing onboarding.");
+      setStep("profile");
+      return;
+    }
     const validationMessage = validateStep(step, profileToSave);
     if (validationMessage) {
       setError(validationMessage);
@@ -434,7 +439,7 @@ export function OnboardingFlow({
               <View style={styles.section}>
                 <Text style={styles.question}>Add your pictures</Text>
                 <Text style={styles.helper}>
-                  Choose up to six photos that feel like you.
+                  Add at least one photo to continue. You can choose up to six.
                 </Text>
                 <View style={styles.photoRow}>
                   {profile.profile.photos.map((reference, index) => (

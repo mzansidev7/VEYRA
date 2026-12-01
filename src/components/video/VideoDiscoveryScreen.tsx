@@ -83,7 +83,7 @@ const REPORT_REASONS: { value: ReportReason; label: string }[] = [
   { value: "other", label: "Something else" },
 ];
 const NATIVE_CALL_SUPPORTED = Platform.OS !== "web" && !isRunningInExpoGo();
-const VIDEO_ACCENT = "#E98B78";
+const VIDEO_ACCENT = brandColors.accent;
 
 export function VideoDiscoveryScreen({
   userId,
@@ -1092,7 +1092,7 @@ function SessionCard({
             disabled={busy}
             onPress={() => onDecision("like")}
             styles={styles}
-            icon={<Heart size={17} color="#331B1D" />}
+            icon={<Heart size={17} color="#252642" />}
           />
         </View>
       </View>
@@ -1727,7 +1727,7 @@ function createStyles(colors: SystemColors) {
       backgroundColor: VIDEO_ACCENT,
     },
     primaryButtonText: {
-      color: "#331B1D",
+      color: "#252642",
       fontSize: 14,
       fontWeight: "700",
       textAlign: "center",

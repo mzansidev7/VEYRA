@@ -861,7 +861,7 @@ const styles = StyleSheet.create({
     paddingVertical: 10,
   },
   backText: {
-    color: "#FFF8F4",
+    color: "#F2F1FF",
     fontSize: 13,
   },
   formLogo: {
@@ -880,7 +880,7 @@ const styles = StyleSheet.create({
     marginBottom: 9,
   },
   formTitle: {
-    color: "#FFF8F4",
+    color: "#F2F1FF",
     fontSize: 31,
     lineHeight: 38,
     fontWeight: "700",
@@ -911,7 +911,7 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: "rgba(255,255,255,0.34)",
     borderRadius: 12,
-    color: "#FFF8F4",
+    color: "#F2F1FF",
     backgroundColor: "rgba(255,255,255,0.08)",
     fontSize: 14,
   },
@@ -928,7 +928,7 @@ const styles = StyleSheet.create({
     flex: 1,
     minHeight: 48,
     paddingHorizontal: 14,
-    color: "#FFF8F4",
+    color: "#F2F1FF",
     fontSize: 14,
   },
   passwordVisibilityButton: {

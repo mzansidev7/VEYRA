@@ -33,7 +33,7 @@ const veyraNotification = createCustomNotification<MemberNotificationPayload>(
         <Row modifiers={[paddingAll(14)]}>
           <Column verticalArrangement={{ spacedBy: 3 }}>
             <Text
-              color="#766A75"
+              color="#7772C9"
               style={{
                 fontSize: 10,
                 fontWeight: "700",
@@ -43,7 +43,7 @@ const veyraNotification = createCustomNotification<MemberNotificationPayload>(
               VEYRA
             </Text>
             <Text
-              color="#291D2A"
+              color="#252642"
               maxLines={1}
               overflow="ellipsis"
               style={{ fontSize: 15, fontWeight: "600" }}
@@ -51,7 +51,7 @@ const veyraNotification = createCustomNotification<MemberNotificationPayload>(
               {title}
             </Text>
             <Text
-              color="#514651"
+              color="#666987"
               maxLines={1}
               overflow="ellipsis"
               style={{ fontSize: 12 }}
@@ -67,7 +67,7 @@ const veyraNotification = createCustomNotification<MemberNotificationPayload>(
           verticalArrangement={{ spacedBy: 6 }}
         >
           <Text
-            color="#766A75"
+            color="#7772C9"
             style={{
               fontSize: 10,
               fontWeight: "700",
@@ -76,11 +76,11 @@ const veyraNotification = createCustomNotification<MemberNotificationPayload>(
           >
             VEYRA
           </Text>
-          <Text color="#291D2A" style={{ fontSize: 16, fontWeight: "600" }}>
+          <Text color="#252642" style={{ fontSize: 16, fontWeight: "600" }}>
             {title}
           </Text>
           <Text
-            color="#514651"
+            color="#666987"
             maxLines={4}
             overflow="ellipsis"
             style={{ fontSize: 14 }}
@@ -93,7 +93,7 @@ const veyraNotification = createCustomNotification<MemberNotificationPayload>(
         <Row modifiers={[paddingAll(14)]}>
           <Column verticalArrangement={{ spacedBy: 3 }}>
             <Text
-              color="#766A75"
+              color="#7772C9"
               style={{
                 fontSize: 10,
                 fontWeight: "700",
@@ -103,7 +103,7 @@ const veyraNotification = createCustomNotification<MemberNotificationPayload>(
               VEYRA
             </Text>
             <Text
-              color="#291D2A"
+              color="#252642"
               maxLines={2}
               overflow="ellipsis"
               style={{ fontSize: 14, fontWeight: "600" }}
@@ -111,7 +111,7 @@ const veyraNotification = createCustomNotification<MemberNotificationPayload>(
               {title}
             </Text>
             <Text
-              color="#514651"
+              color="#666987"
               maxLines={2}
               overflow="ellipsis"
               style={{ fontSize: 12 }}
@@ -133,7 +133,7 @@ export async function presentMemberNotification(
     channelId: channelByCategory[notification.category],
     title: notification.title,
     text: notification.body,
-    color: "#291D2A",
+    color: "#7772C9",
     url: createMemberNotificationDeepLink(notification.linkUrl),
   });
 }

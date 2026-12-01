@@ -336,12 +336,12 @@ const styles = StyleSheet.create({
     padding: 28,
   },
   placeholderInitial: {
-    color: "#FAF7F4",
+    color: "#F2F1FF",
     fontSize: 64,
     fontWeight: "700",
   },
   placeholderText: {
-    color: "#FAF7F4",
+    color: "#F2F1FF",
     fontSize: 15,
     textAlign: "center",
   },
@@ -388,7 +388,7 @@ const styles = StyleSheet.create({
     overflow: "hidden",
     borderWidth: 1,
     borderColor: "rgba(255,255,255,0.65)",
-    backgroundColor: "#493A4A",
+    backgroundColor: "#454665",
   },
   callControls: {
     paddingHorizontal: 18,

@@ -35,7 +35,11 @@ import {
   type LocalDatingProfile,
   type OnboardingStep,
 } from "../../data/localProfile";
-import { systemColors, type SystemColors } from "../../systemColors";
+import {
+  brandColors,
+  systemColors,
+  type SystemColors,
+} from "../../systemColors";
 import {
   IdentityCard,
   ProfileMenuItem,
@@ -53,7 +57,7 @@ import { useProfileVoiceIntroUrl } from "./useProfileVoiceIntroUrl";
 import { SubscriptionPlans } from "./SubscriptionPlans";
 import { AppReleaseModal } from "./AppReleaseModal";
 
-const PROFILE_ACCENT = "#E98B78";
+const PROFILE_ACCENT = brandColors.accent;
 
 type ProfileScreenProps = {
   profile: LocalDatingProfile | null;
@@ -373,7 +377,7 @@ export function ProfileScreen({
 
         <SubscriptionPlans colors={colors} styles={styles} />
 
-        <View style={styles.menuGroup}>
+        <View style={[styles.menuGroup, { marginTop: 16 }]}>
           <ProfileMenuItem
             icon={Download}
             title="Download new version"
@@ -742,7 +746,7 @@ const createStyles = (colors: SystemColors) =>
       backgroundColor: PROFILE_ACCENT,
     },
     primaryButtonText: {
-      color: "#331B1D",
+      color: "#252642",
       fontSize: 11,
       fontWeight: "700",
     },
@@ -822,6 +826,8 @@ const createStyles = (colors: SystemColors) =>
     },
     logoutGroup: {
       marginTop: 16,
+      paddingHorizontal: 0,
+      backgroundColor: "transparent",
     },
     menuItem: {
       minHeight: 56,
@@ -996,7 +1002,7 @@ const createStyles = (colors: SystemColors) =>
       backgroundColor: PROFILE_ACCENT,
     },
     memberCardActionText: {
-      color: "#331B1D",
+      color: "#252642",
       fontSize: 10,
       fontWeight: "700",
     },
@@ -1178,7 +1184,7 @@ const createStyles = (colors: SystemColors) =>
       opacity: 0.6,
     },
     verificationStepActionText: {
-      color: "#331B1D",
+      color: "#252642",
       fontSize: 13,
       fontWeight: "700",
     },
@@ -1633,7 +1639,7 @@ const createStyles = (colors: SystemColors) =>
       backgroundColor: PROFILE_ACCENT,
     },
     modalActionText: {
-      color: "#331B1D",
+      color: "#252642",
       fontSize: 12,
       fontWeight: "700",
     },

@@ -10,6 +10,47 @@ const corsHeaders = {
 const DEFAULT_TIMEZONE = "Africa/Johannesburg";
 const PHOTO_URL_TTL_SECONDS = 86400;
 
+async function requireDailyFiveCompletion(
+  adminClient: ReturnType<typeof createClient>,
+  userId: string,
+  timezone: string,
+): Promise<Response | null> {
+  const { data, error } = await adminClient.rpc("get_daily_five_feed", {
+    p_user_id: userId,
+    p_timezone: timezone,
+  });
+  if (error) {
+    console.error("Could not verify Daily 5 completion for Explore.", error);
+    return jsonResponse(
+      { error: "Daily 5 completion could not be verified." },
+      500,
+    );
+  }
+  if (
+    !isRecord(data) ||
+    typeof data.selected_count !== "number" ||
+    !Number.isInteger(data.selected_count) ||
+    typeof data.explored_count !== "number" ||
+    !Number.isInteger(data.explored_count) ||
+    data.selected_count < 0 ||
+    data.selected_count > 5 ||
+    data.explored_count < 0 ||
+    data.explored_count > data.selected_count
+  ) {
+    return jsonResponse(
+      { error: "Daily 5 completion could not be verified." },
+      500,
+    );
+  }
+  if (data.selected_count > 0 && data.explored_count < data.selected_count) {
+    return jsonResponse(
+      { error: "Complete today’s Daily 5 to unlock Explore." },
+      403,
+    );
+  }
+  return null;
+}
+
 Deno.serve(async (request: Request) => {
   if (request.method === "OPTIONS") {
     return new Response("ok", { headers: corsHeaders });
@@ -832,14 +873,22 @@ Deno.serve(async (request: Request) => {
       );
     }
 
+    const timezone =
+      typeof body.timezone === "string" && body.timezone.length <= 100
+        ? body.timezone
+        : DEFAULT_TIMEZONE;
+    const dailyFiveGateError = await requireDailyFiveCompletion(
+      adminClient,
+      user.id,
+      timezone,
+    );
+    if (dailyFiveGateError) return dailyFiveGateError;
+
     const { data, error } = await adminClient.rpc(
       "get_explore_feed_with_fallback",
       {
         p_user_id: user.id,
-        p_timezone:
-          typeof body.timezone === "string" && body.timezone.length <= 100
-            ? body.timezone
-            : DEFAULT_TIMEZONE,
+        p_timezone: timezone,
         p_radius_km: radiusKm,
         p_intention: intention,
       },
@@ -881,14 +930,22 @@ Deno.serve(async (request: Request) => {
       typeof body.intention === "string" && body.intention.length <= 100
         ? body.intention
         : null;
+    const timezone =
+      typeof body.timezone === "string" && body.timezone.length <= 100
+        ? body.timezone
+        : DEFAULT_TIMEZONE;
+    const dailyFiveGateError = await requireDailyFiveCompletion(
+      adminClient,
+      user.id,
+      timezone,
+    );
+    if (dailyFiveGateError) return dailyFiveGateError;
+
     const { data, error } = await adminClient.rpc("record_explore_action", {
       p_user_id: user.id,
       p_target_user_id: body.targetUserId,
       p_action: body.action,
-      p_timezone:
-        typeof body.timezone === "string" && body.timezone.length <= 100
-          ? body.timezone
-          : DEFAULT_TIMEZONE,
+      p_timezone: timezone,
       p_radius_km: body.radiusKm,
       p_intention: intention,
     });

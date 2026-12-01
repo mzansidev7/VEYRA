@@ -9,6 +9,13 @@ import {
   type PrivacySettings,
 } from "../asyncStore/profileStore/privacySettingsStore";
 
+export type SafetyReportReason =
+  | "inappropriate"
+  | "harassment"
+  | "spam"
+  | "fake_profile"
+  | "other";
+
 const DATABASE_COLUMNS: Record<keyof PrivacySettings, string> = {
   discoverable: "discoverable",
   showInDailyFive: "show_in_daily_five",
@@ -145,6 +152,29 @@ export async function blockUser(
   await updatePrivacySettingsCache(userId, (data) => ({
     ...data,
     blockedUsers: addPrivacyListEntry(data.blockedUsers, blockedUserId),
+  }));
+}
+
+export async function reportAndBlockProfile(
+  userId: string,
+  reportedUserId: string,
+  reason: SafetyReportReason,
+): Promise<void> {
+  if (userId === reportedUserId) {
+    throw new Error("You cannot report your own profile.");
+  }
+  const { error } = await getSupabaseClient().rpc("report_discovery_profile", {
+    p_reported_user_id: reportedUserId,
+    p_reason: reason,
+  });
+  if (error) {
+    throw new Error(
+      `Could not submit your report: ${error.message}`,
+    );
+  }
+  await updatePrivacySettingsCache(userId, (data) => ({
+    ...data,
+    blockedUsers: addPrivacyListEntry(data.blockedUsers, reportedUserId),
   }));
 }
 

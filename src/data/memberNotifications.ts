@@ -134,7 +134,7 @@ export async function registerPushNotifications(
           importance: Notifications.AndroidImportance.DEFAULT,
           sound: "default",
           vibrationPattern: [0, 250, 250, 250],
-          lightColor: "#DDA8B8",
+          lightColor: "#B7A6F2",
         }),
       ),
     );

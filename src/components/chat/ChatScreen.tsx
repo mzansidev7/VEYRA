@@ -1,7 +1,6 @@
 import {
   useCallback,
   useEffect,
-  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -12,12 +11,10 @@ import {
   AppState,
   Animated,
   Dimensions,
-  Easing,
   Image,
   Keyboard,
   KeyboardAvoidingView,
   Modal,
-  PanResponder,
   Platform,
   Pressable,
   ScrollView,
@@ -89,12 +86,22 @@ import {
 } from "expo-screen-capture";
 import { IdentityVerifiedBadge } from "../IdentityVerifiedBadge";
 import { ProfilePhotoGallery } from "../ProfilePhotoGallery";
+import { MomentsFeature } from "../moments/MomentsFeature";
 import { blockUser } from "../../data/privacySettings";
 import { reportChatMessage } from "../../data/support";
 import EmojiPicker from "../../lib/EmojiPicker";
 import {
   getChatFeed,
+  getCachedChatFeed,
+  getCachedConversationMessages,
+  getSessionCachedLockedMessages,
   getConversationMessages,
+  saveChatFeedCache,
+  saveConversationMessagesCache,
+  saveSessionLockedMessagesCache,
+  removeCachedConversationMessages,
+  removeSessionLockedMessagesCache,
+  clearSessionLockedMessagesCache,
   clearViewOnceLocalCache,
   deleteConversationMessageForEveryone,
   deleteLocalChatFile,
@@ -128,7 +135,11 @@ import {
 } from "../../data/chat";
 import { useOnlineStatuses } from "../../data/onlinePresence";
 import { recordProfileView } from "../../data/dailyDiscovery";
-import { systemColors, type SystemColors } from "../../systemColors";
+import {
+  brandColors,
+  systemColors,
+  type SystemColors,
+} from "../../systemColors";
 import {
   endVideoDiscoveryCall,
   getVideoCallToken,
@@ -210,7 +221,7 @@ const STARTER_PROMPTS = [
   "What’s a place you’d love to visit together?",
 ];
 const REPLY_MESSAGE_MARKER = "__veyra_reply__:";
-const CHAT_ACCENT = "#E98B78";
+const CHAT_ACCENT = brandColors.accent;
 const MESSAGE_REACTIONS: {
   value: ChatReactionValue;
   emoji: string;
@@ -262,6 +273,7 @@ export function ChatScreen({
     "search" | "online" | "locked"
   >("search");
   const [isFilterPanelVisible, setIsFilterPanelVisible] = useState(true);
+  const [isMomentsPageVisible, setIsMomentsPageVisible] = useState(false);
   const [search, setSearch] = useState("");
   const [pinEntryMode, setPinEntryMode] = useState(false);
   const [pinValue, setPinValue] = useState("");
@@ -285,6 +297,8 @@ export function ChatScreen({
   const [unreadDividerCount, setUnreadDividerCount] = useState(0);
   const [draft, setDraft] = useState("");
   const [mediaDrafts, setMediaDrafts] = useState<MediaDraft[]>([]);
+  const [isMediaPreviewVisible, setIsMediaPreviewVisible] = useState(false);
+  const [mediaPreviewIndex, setMediaPreviewIndex] = useState(0);
   const [uploadProgress, setUploadProgress] = useState("");
   const [uploadProgressPercent, setUploadProgressPercent] = useState<
     number | null
@@ -320,12 +334,15 @@ export function ChatScreen({
   const [previewGalleryIndex, setPreviewGalleryIndex] = useState(0);
   const [notice, setNotice] = useState("");
   const [messageError, setMessageError] = useState("");
+  const lockedChatCacheAuthorized = useRef(false);
   const revokeLockedChatView = useCallback(() => {
     if (lockedAccessTimer.current) {
       clearTimeout(lockedAccessTimer.current);
       lockedAccessTimer.current = null;
     }
     setLockedConversations(null);
+    lockedChatCacheAuthorized.current = false;
+    clearSessionLockedMessagesCache(userId);
     setMessageView("search");
     setPinEntryMode(false);
     setPinValue("");
@@ -337,7 +354,7 @@ export function ChatScreen({
           : "Locked Chats access could not be revoked.",
       );
     });
-  }, []);
+  }, [userId]);
   const grantLockedChatView = useCallback(() => {
     if (lockedAccessTimer.current) clearTimeout(lockedAccessTimer.current);
     lockedAccessTimer.current = setTimeout(
@@ -349,6 +366,9 @@ export function ChatScreen({
     const subscription = AppState.addEventListener("change", (nextState) => {
       if (nextState !== "active" && lockedAccessTimer.current) {
         revokeLockedChatView();
+      } else if (nextState !== "active") {
+        lockedChatCacheAuthorized.current = false;
+        clearSessionLockedMessagesCache(userId);
       }
     });
     return () => {
@@ -376,6 +396,10 @@ export function ChatScreen({
   const scrollRef = useRef<ComponentRef<typeof ScrollView>>(null);
   const composerInputRef = useRef<ComponentRef<typeof TextInput>>(null);
   const sessionExpiryHandled = useRef(false);
+  const cacheHydratedUserId = useRef<string | null>(null);
+  const messagesRequestId = useRef(0);
+  const cachedConversationIds = useRef(new Set<string>());
+  const cachedConversationUserId = useRef(userId);
   const onlineTargetIds = useMemo(
     () =>
       [
@@ -433,11 +457,44 @@ export function ChatScreen({
 
   const loadFeed = useCallback(
     async (background = false) => {
-      if (!background) setIsLoading(true);
+      if (!background) {
+        setIsLoading(true);
+        if (cacheHydratedUserId.current !== userId) {
+          cacheHydratedUserId.current = userId;
+          try {
+            const cachedFeed = await getCachedChatFeed(userId);
+            if (cachedFeed) {
+              setFeed(cachedFeed);
+              setIsLoading(false);
+            }
+          } catch (cacheError) {
+            setNotice(
+              cacheError instanceof Error
+                ? `Saved conversations could not be read: ${cacheError.message}`
+                : "Saved conversations could not be read.",
+            );
+          }
+        }
+      }
       setError("");
       try {
         const nextFeed = await getChatFeed();
         setFeed(nextFeed);
+        try {
+          await saveChatFeedCache(userId, nextFeed);
+          setNotice((current) =>
+            current.startsWith("Saved conversations could not be read:") ||
+            current.startsWith("Could not save conversations for quick access:")
+              ? ""
+              : current,
+          );
+        } catch (cacheError) {
+          setNotice(
+            cacheError instanceof Error
+              ? `Could not save conversations for quick access: ${cacheError.message}`
+              : "Could not save conversations for quick access.",
+          );
+        }
         if (nextFeed.cleanupWarning) {
           setNotice(
             `Expired View Once media cleanup is pending: ${nextFeed.cleanupWarning}`,
@@ -472,7 +529,7 @@ export function ChatScreen({
         setIsLoading(false);
       }
     },
-    [onSessionExpired],
+    [onSessionExpired, userId],
   );
 
   useEffect(() => {
@@ -489,10 +546,87 @@ export function ChatScreen({
 
   const loadMessages = useCallback(
     async (conversationId: string, markRead: boolean) => {
+      const requestId = ++messagesRequestId.current;
       setMessageError("");
+      const isLockedConversation =
+        activeConversation?.id === conversationId &&
+        activeConversation.locked;
+      if (cachedConversationUserId.current !== userId) {
+        cachedConversationIds.current.clear();
+        cachedConversationUserId.current = userId;
+      }
+      const cacheConversationKey = `${userId}:${conversationId}`;
+      if (isLockedConversation) {
+        if (lockedChatCacheAuthorized.current) {
+          const lockedCacheKey = `${cacheConversationKey}:locked`;
+          if (!cachedConversationIds.current.has(lockedCacheKey)) {
+            cachedConversationIds.current.add(lockedCacheKey);
+            const cachedMessages = getSessionCachedLockedMessages(
+              userId,
+              conversationId,
+            );
+            if (cachedMessages) {
+              setMessages(cachedMessages);
+              setIsLoadingMessages(false);
+            }
+          }
+        }
+      } else if (!cachedConversationIds.current.has(cacheConversationKey)) {
+        try {
+          const cachedMessages = await getCachedConversationMessages(
+            userId,
+            conversationId,
+          );
+          cachedConversationIds.current.add(cacheConversationKey);
+          if (requestId !== messagesRequestId.current) return;
+          if (cachedMessages) {
+            setMessages(cachedMessages);
+            setIsLoadingMessages(false);
+          }
+        } catch (cacheError) {
+          cachedConversationIds.current.add(cacheConversationKey);
+          if (requestId === messagesRequestId.current) {
+            setMessageError(
+              cacheError instanceof Error
+                ? `Saved messages could not be read: ${cacheError.message}`
+                : "Saved messages could not be read.",
+            );
+          }
+        }
+      }
       try {
         const nextMessages = await getConversationMessages(conversationId);
+        if (requestId !== messagesRequestId.current) return;
         setMessages(nextMessages);
+        setIsLoadingMessages(false);
+        if (isLockedConversation && lockedChatCacheAuthorized.current) {
+          saveSessionLockedMessagesCache(
+            userId,
+            conversationId,
+            nextMessages,
+          );
+          cachedConversationIds.current.add(`${cacheConversationKey}:locked`);
+        } else if (!isLockedConversation) {
+          try {
+            await saveConversationMessagesCache(
+              userId,
+              conversationId,
+              nextMessages,
+            );
+            setMessageError((current) =>
+              current.startsWith("Saved messages could not be read:") ||
+              current.startsWith("Could not save messages for quick access:")
+                ? ""
+                : current,
+            );
+          } catch (cacheError) {
+            setMessageError(
+              cacheError instanceof Error
+                ? `Could not save messages for quick access: ${cacheError.message}`
+                : "Could not save messages for quick access.",
+            );
+          }
+        }
         if (markRead) {
           let firstUnreadIndex = -1;
           let unreadSeen = 0;
@@ -533,10 +667,12 @@ export function ChatScreen({
             : "Could not load this conversation.",
         );
       } finally {
-        setIsLoadingMessages(false);
+        if (requestId === messagesRequestId.current) {
+          setIsLoadingMessages(false);
+        }
       }
     },
-    [loadFeed, onSessionExpired, userId],
+    [activeConversation, loadFeed, onSessionExpired, userId],
   );
 
   const reactToMessage = useCallback(
@@ -545,7 +681,7 @@ export function ChatScreen({
       if (!target || !activeConversation) return;
       try {
         await setConversationMessageReaction(target.id, reaction);
-        setMessages(await getConversationMessages(activeConversation.id));
+        await loadMessages(activeConversation.id, false);
       } catch (reactionError) {
         setMessageError(
           reactionError instanceof Error
@@ -556,7 +692,7 @@ export function ChatScreen({
         setMessageMenuTarget(null);
       }
     },
-    [activeConversation, messageMenuTarget],
+    [activeConversation, loadMessages, messageMenuTarget],
   );
 
   const deleteMessageForMe = useCallback(async () => {
@@ -568,7 +704,10 @@ export function ChatScreen({
         current.filter((message) => message.id !== target.id),
       );
       setNotice("Message deleted for you.");
-      if (activeConversation) void loadFeed(true);
+      if (activeConversation) {
+        void loadMessages(activeConversation.id, false);
+        void loadFeed(true);
+      }
     } catch (deleteError) {
       setMessageError(
         deleteError instanceof Error
@@ -578,7 +717,7 @@ export function ChatScreen({
     } finally {
       setMessageMenuTarget(null);
     }
-  }, [activeConversation, loadFeed, messageMenuTarget]);
+  }, [activeConversation, loadFeed, loadMessages, messageMenuTarget]);
 
   const deleteMessageForEveryone = useCallback(async () => {
     const target = messageMenuTarget;
@@ -946,7 +1085,7 @@ export function ChatScreen({
                   ]}
                 >
                   <Text
-                    style={[styles.videoCallPrimaryText, { color: "#331B1D" }]}
+                    style={[styles.videoCallPrimaryText, { color: "#252642" }]}
                   >
                     Accept call
                   </Text>
@@ -1100,9 +1239,12 @@ export function ChatScreen({
       setUploadProgressPercent(null);
       setMediaSendFailed(false);
       setIsLoadingMessages(true);
+      const cacheConversationKey = `${userId}:${conversation.id}`;
+      cachedConversationIds.current.delete(cacheConversationKey);
+      cachedConversationIds.current.delete(`${cacheConversationKey}:locked`);
       setActiveConversation(conversation);
     },
-    [feed],
+    [feed, userId],
   );
 
   const openExistingConversation = useCallback(
@@ -1115,6 +1257,49 @@ export function ChatScreen({
       });
     },
     [openConversation],
+  );
+
+  const canReplyToMomentAuthor = useCallback(
+    (authorId: string) => {
+      const conversation = feed?.conversations.find(
+        (item) => item.person.id === authorId,
+      );
+      if (conversation) return conversation.lockedAt === null;
+      return Boolean(
+        feed?.newMatches.some((match) => match.person.id === authorId),
+      );
+    },
+    [feed],
+  );
+
+  const replyToMomentAuthor = useCallback(
+    (authorId: string, message: string) => {
+      const conversation = feed?.conversations.find(
+        (item) => item.person.id === authorId,
+      );
+      if (conversation) {
+        if (conversation.lockedAt !== null) return;
+        openConversation({
+          id: conversation.id,
+          matchId: conversation.matchId,
+          person: conversation.person,
+        });
+      } else {
+        const newMatch = feed?.newMatches.find(
+          (item) => item.person.id === authorId,
+        );
+        if (!newMatch) return;
+        openConversation({
+          id: newMatch.conversationId,
+          matchId: newMatch.matchId,
+          person: newMatch.person,
+        });
+      }
+      setDraft(message);
+      setIsMomentsPageVisible(false);
+      setTimeout(() => composerInputRef.current?.focus(), 350);
+    },
+    [feed, openConversation],
   );
 
   const archiveConversation = useCallback(
@@ -1192,6 +1377,7 @@ export function ChatScreen({
     setIsPinBusy(true);
     try {
       const conversations = await getLockedChatFeed(submittedPin);
+      lockedChatCacheAuthorized.current = true;
       grantLockedChatView();
       setLockedConversations(conversations);
       setMessageView("locked");
@@ -1210,6 +1396,7 @@ export function ChatScreen({
     setPinModalError("");
     setIsPinBusy(true);
     let pinSaved = false;
+    let cacheCleanupWarning: string | null = null;
     try {
       await setChatLockPin(pin);
       pinSaved = true;
@@ -1218,14 +1405,26 @@ export function ChatScreen({
       setPinEntryMode(false);
       if (pendingLockConversation) {
         await setConversationLocked(pendingLockConversation.id, true);
+        try {
+          await removeCachedConversationMessages(
+            userId,
+            pendingLockConversation.id,
+          );
+        } catch (cacheError) {
+          cacheCleanupWarning =
+            cacheError instanceof Error
+              ? `Saved messages could not be removed: ${cacheError.message}`
+              : "Saved messages could not be removed.";
+        }
         setPendingLockConversation(null);
         setActiveConversation(null);
         setNotice(
-          `${pendingLockConversation.person.name}’s conversation was locked.`,
+          `${pendingLockConversation.person.name}’s conversation was locked.${cacheCleanupWarning ? ` ${cacheCleanupWarning}` : ""}`,
         );
         void loadFeed(true);
       } else {
         const conversations = await getLockedChatFeed(pin);
+        lockedChatCacheAuthorized.current = true;
         grantLockedChatView();
         setLockedConversations(conversations);
         setMessageView("locked");
@@ -1277,6 +1476,7 @@ export function ChatScreen({
     if (conversation.locked) {
       try {
         await setConversationLocked(conversation.id, false);
+        removeSessionLockedMessagesCache(userId, conversation.id);
         setActiveConversation({ ...conversation, locked: false });
         setLockedConversations(
           (current) =>
@@ -1302,9 +1502,20 @@ export function ChatScreen({
         return;
       }
       await setConversationLocked(conversation.id, true);
+      let cacheCleanupWarning: string | null = null;
+      try {
+        await removeCachedConversationMessages(userId, conversation.id);
+      } catch (cacheError) {
+        cacheCleanupWarning =
+          cacheError instanceof Error
+            ? `Saved messages could not be removed: ${cacheError.message}`
+            : "Saved messages could not be removed.";
+      }
       setActiveConversation(null);
       if (messageView === "locked") revokeLockedChatView();
-      setNotice(`${conversation.person.name}’s conversation was locked.`);
+      setNotice(
+        `${conversation.person.name}’s conversation was locked.${cacheCleanupWarning ? ` ${cacheCleanupWarning}` : ""}`,
+      );
       void loadFeed(true);
     } catch (cause) {
       setMessageError(
@@ -1320,6 +1531,7 @@ export function ChatScreen({
   ) => {
     try {
       await setConversationLocked(conversation.id, false);
+      removeSessionLockedMessagesCache(userId, conversation.id);
       setLockedConversations(
         (current) =>
           current?.filter((item) => item.id !== conversation.id) ?? null,
@@ -1458,6 +1670,7 @@ export function ChatScreen({
           message.id === temporaryId ? saved : message,
         ),
       );
+      void loadMessages(conversation.id, false);
       setReplyTarget(null);
       void loadFeed(true);
     } catch (sendError) {
@@ -1668,6 +1881,7 @@ export function ChatScreen({
           "View Once attachment sent. It will expire if it is not opened.",
         );
       }
+      void loadMessages(conversation.id, false);
       void loadFeed(true);
     } catch (sendError) {
       setMessageError(
@@ -1678,7 +1892,14 @@ export function ChatScreen({
     } finally {
       setIsSending(false);
     }
-  }, [activeConversation, isSending, loadFeed, pendingViewOnce, userId]);
+  }, [
+    activeConversation,
+    isSending,
+    loadFeed,
+    loadMessages,
+    pendingViewOnce,
+    userId,
+  ]);
 
   const cancelPendingViewOnce = useCallback(() => {
     const pending = pendingViewOnce;
@@ -1752,6 +1973,8 @@ export function ChatScreen({
             viewOnce: isViewOnceMode,
           };
         });
+        setMediaPreviewIndex(mediaDrafts.length);
+        setIsMediaPreviewVisible(selected.length > 0);
         setMediaDrafts((current) => [...current, ...selected]);
         setMediaSendFailed(false);
       } catch (pickerError) {
@@ -1905,6 +2128,7 @@ export function ChatScreen({
           "View Once voice message sent. It will expire if it is not opened.",
         );
       }
+      void loadMessages(conversation.id, false);
       void loadFeed(true);
     } catch (sendError) {
       setMessageError(
@@ -1915,7 +2139,14 @@ export function ChatScreen({
     } finally {
       setIsSending(false);
     }
-  }, [activeConversation, isSending, loadFeed, pendingVoiceRecording, userId]);
+  }, [
+    activeConversation,
+    isSending,
+    loadFeed,
+    loadMessages,
+    pendingVoiceRecording,
+    userId,
+  ]);
 
   const cancelPendingVoiceRecording = useCallback(() => {
     const pending = pendingVoiceRecording;
@@ -1950,13 +2181,36 @@ export function ChatScreen({
     if (!conversation || !safetyAction || isSavingSafety) return;
     setIsSavingSafety(true);
     setMessageError("");
+    let cacheCleanupWarning: string | null = null;
     try {
       if (safetyAction === "block") {
         await blockUser(userId, conversation.person.id);
-        setNotice("This member is blocked. The conversation is closed.");
+        removeSessionLockedMessagesCache(userId, conversation.id);
+        try {
+          await removeCachedConversationMessages(userId, conversation.id);
+        } catch (cacheError) {
+          cacheCleanupWarning =
+            cacheError instanceof Error
+              ? ` Saved messages could not be removed: ${cacheError.message}`
+              : " Saved messages could not be removed.";
+        }
+        setNotice(
+          `This member is blocked. The conversation is closed.${cacheCleanupWarning ?? ""}`,
+        );
       } else if (safetyAction === "unmatch") {
         await unmatchConversation(conversation.id);
-        setNotice("You’ve unmatched. This conversation is now closed.");
+        removeSessionLockedMessagesCache(userId, conversation.id);
+        try {
+          await removeCachedConversationMessages(userId, conversation.id);
+        } catch (cacheError) {
+          cacheCleanupWarning =
+            cacheError instanceof Error
+              ? ` Saved messages could not be removed: ${cacheError.message}`
+              : " Saved messages could not be removed.";
+        }
+        setNotice(
+          `You’ve unmatched. This conversation is now closed.${cacheCleanupWarning ?? ""}`,
+        );
       } else if (safetyAction === "report-message") {
         if (!reportedMessageId) {
           throw new Error("Select a message to report.");
@@ -1996,7 +2250,7 @@ export function ChatScreen({
   if (activeConversation) {
     return (
       <KeyboardAvoidingView
-        behavior={Platform.OS === "ios" ? "padding" : "height"}
+        behavior={Platform.OS === "ios" ? "padding" : undefined}
         style={[styles.screen, { backgroundColor: colors.background }]}
       >
         <View style={styles.chatHeader}>
@@ -2019,6 +2273,7 @@ export function ChatScreen({
                 person={activeConversation.person}
                 size={44}
                 styles={styles}
+                colors={colors}
               />
               <View
                 style={[
@@ -2121,6 +2376,7 @@ export function ChatScreen({
                 person={activeConversation.person}
                 size={68}
                 styles={styles}
+                colors={colors}
               />
               <Text style={styles.connectionIntroTitle}>
                 Something meaningful could start here.
@@ -2165,6 +2421,62 @@ export function ChatScreen({
                 </Text>
               </Pressable>
             </View>
+          ) : null}
+          {mediaDrafts.length > 0 ? (
+            <MediaDraftPreview
+              attachments={mediaDrafts}
+              currentIndex={mediaPreviewIndex}
+              visible={isMediaPreviewVisible}
+              colors={colors}
+              isSending={isSending}
+              onNavigate={setMediaPreviewIndex}
+              onCaptionChange={(id, caption) => {
+                setMediaSendFailed(false);
+                setMediaDrafts((current) =>
+                  current.map((item) =>
+                    item.id === id ? { ...item, caption } : item,
+                  ),
+                );
+              }}
+              onToggleViewOnce={(id) => {
+                setMediaSendFailed(false);
+                setMediaDrafts((current) =>
+                  current.map((item) =>
+                    item.id === id ? { ...item, viewOnce: !item.viewOnce } : item,
+                  ),
+                );
+              }}
+              onMove={(direction) => {
+                const nextIndex = mediaPreviewIndex + direction;
+                if (nextIndex < 0 || nextIndex >= mediaDrafts.length) return;
+                setMediaDrafts((current) => {
+                  const next = [...current];
+                  [next[mediaPreviewIndex], next[nextIndex]] = [
+                    next[nextIndex],
+                    next[mediaPreviewIndex],
+                  ];
+                  return next;
+                });
+                setMediaPreviewIndex(nextIndex);
+              }}
+              onRemove={() => {
+                setMediaSendFailed(false);
+                const nextDrafts = mediaDrafts.filter(
+                  (_, index) => index !== mediaPreviewIndex,
+                );
+                setMediaDrafts(nextDrafts);
+                if (nextDrafts.length === 0) {
+                  setMediaPreviewIndex(0);
+                  setIsMediaPreviewVisible(false);
+                } else {
+                  setMediaPreviewIndex(
+                    Math.min(mediaPreviewIndex, nextDrafts.length - 1),
+                  );
+                }
+              }}
+              onClose={() => setIsMediaPreviewVisible(false)}
+              onSend={() => void sendMessage()}
+            />
           ) : null}
           {isLoadingMessages ? (
             <>
@@ -2293,7 +2605,10 @@ export function ChatScreen({
                             openingAttachmentKey={openingViewOnceId}
                             colors={colors}
                             styles={styles}
-                            onPreview={(attachment, attachmentIndex) => {
+                            onOpenMessageActions={() =>
+                              setMessageMenuTarget(message)
+                            }
+                            onPreview={(attachment, selectedIndex) => {
                               const gallery = message.attachments
                                 .filter(
                                   (item) =>
@@ -2305,17 +2620,9 @@ export function ChatScreen({
                                   ...item,
                                   kind: item.kind as "image" | "video",
                                 }));
-                              const selectedIndex = gallery.findIndex(
-                                (item) =>
-                                  item.path === attachment.path &&
-                                  item.kind === attachment.kind,
-                              );
+              if (selectedIndex < 0 || !gallery[selectedIndex]) return;
                               setPreviewGallery(gallery);
-                              setPreviewGalleryIndex(
-                                selectedIndex >= 0
-                                  ? selectedIndex
-                                  : attachmentIndex,
-                              );
+                              setPreviewGalleryIndex(selectedIndex);
                               setPreviewAttachment(attachment);
                             }}
                             onOpenViewOnce={(attachment) =>
@@ -2488,6 +2795,20 @@ export function ChatScreen({
                 {mediaDrafts.length}{" "}
                 {mediaDrafts.length === 1 ? "attachment" : "attachments"}
               </Text>
+              <Pressable
+                accessibilityRole="button"
+                onPress={() => setIsMediaPreviewVisible(true)}
+                style={styles.mediaDraftReviewButton}
+              >
+                <Text
+                  style={[
+                    styles.mediaDraftReviewText,
+                    { color: CHAT_ACCENT },
+                  ]}
+                >
+                  Full preview
+                </Text>
+              </Pressable>
               <Text
                 accessibilityRole={uploadProgress ? "text" : undefined}
                 accessibilityLiveRegion="polite"
@@ -2632,7 +2953,7 @@ export function ChatScreen({
                         <Text
                           style={[
                             styles.viewOnceBadgeText,
-                            { color: "#331B1D" },
+                            { color: "#252642" },
                           ]}
                         >
                           1
@@ -2815,7 +3136,7 @@ export function ChatScreen({
                     loaderShown={false}
                   />
                 ) : (
-                  <Send color="#331B1D" size={17} />
+                  <Send color="#252642" size={17} />
                 )}
               </Pressable>
             ) : (
@@ -2846,9 +3167,9 @@ export function ChatScreen({
                     loaderShown={false}
                   />
                 ) : isRecording ? (
-                  <Square color="#331B1D" size={15} fill="#331B1D" />
+                  <Square color="#252642" size={15} fill="#252642" />
                 ) : (
-                  <Mic color="#331B1D" size={18} />
+                  <Mic color="#252642" size={18} />
                 )}
               </Pressable>
             )}
@@ -2955,6 +3276,7 @@ export function ChatScreen({
             attachment={previewAttachment}
             gallery={previewGallery}
             currentIndex={previewGalleryIndex}
+            colors={colors}
             onNavigate={(index) => {
               const nextAttachment = previewGallery[index];
               if (!nextAttachment) return;
@@ -3071,7 +3393,7 @@ export function ChatScreen({
             ]}
           >
             <SlidersHorizontal
-              color={isFilterPanelVisible ? "#331B1D" : colors.primary}
+              color={isFilterPanelVisible ? "#252642" : colors.primary}
               size={20}
             />
           </Pressable>
@@ -3181,6 +3503,7 @@ export function ChatScreen({
                         person={conversation.person}
                         size={30}
                         styles={styles}
+                        colors={colors}
                       />
                       <View style={styles.onlinePersonDot} />
                     </View>
@@ -3242,7 +3565,12 @@ export function ChatScreen({
             </View>
           ) : null}
           {!pinEntryMode ? (
-            <View style={styles.filters}>
+            <ScrollView
+              horizontal
+              showsHorizontalScrollIndicator={false}
+              contentContainerStyle={styles.filters}
+              style={styles.filtersScroll}
+            >
               {(
                 [
                   {
@@ -3267,7 +3595,7 @@ export function ChatScreen({
                   ]}
                 >
                   <Icon
-                    color={filter === value ? "#331B1D" : colors.textSecondary}
+                    color={filter === value ? "#252642" : colors.textSecondary}
                     size={17}
                   />
                   {value === "unread" && feed ? (
@@ -3298,7 +3626,16 @@ export function ChatScreen({
                   ) : null}
                 </Pressable>
               ))}
-            </View>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Open Moments"
+                accessibilityHint="Open Moments shared by your matches"
+                onPress={() => setIsMomentsPageVisible(true)}
+                style={[styles.filterButton, styles.momentsFilterButton]}
+              >
+                <Camera color="#F6DCE5" size={18} />
+              </Pressable>
+            </ScrollView>
           ) : null}
         </>
       ) : null}
@@ -3332,6 +3669,7 @@ export function ChatScreen({
         </View>
       ) : messageView === "locked" ? (
         <ScrollView
+          style={styles.conversationScroll}
           contentContainerStyle={styles.conversationList}
           showsVerticalScrollIndicator={false}
         >
@@ -3371,6 +3709,7 @@ export function ChatScreen({
         </ScrollView>
       ) : (
         <ScrollView
+          style={styles.conversationScroll}
           contentContainerStyle={styles.conversationList}
           showsVerticalScrollIndicator={false}
         >
@@ -3396,7 +3735,12 @@ export function ChatScreen({
                     }
                     style={styles.newMatchCard}
                   >
-                    <Avatar person={match.person} size={62} styles={styles} />
+                    <Avatar
+                      person={match.person}
+                      size={62}
+                      styles={styles}
+                      colors={colors}
+                    />
                     <Text numberOfLines={1} style={styles.newMatchName}>
                       {match.person.name}
                     </Text>
@@ -3472,6 +3816,16 @@ export function ChatScreen({
       <Text style={styles.safetyFooter}>
         Conversations are only available between active mutual matches.
       </Text>
+      {isMomentsPageVisible ? (
+        <MomentsFeature
+          userId={userId}
+          colors={colors}
+          visible
+          onClose={() => setIsMomentsPageVisible(false)}
+          canReplyToAuthor={canReplyToMomentAuthor}
+          onReplyPrivately={replyToMomentAuthor}
+        />
+      ) : null}
     </View>
   );
 }
@@ -3511,7 +3865,12 @@ function ConversationRow({
         style={styles.conversationRow}
       >
         <View style={styles.conversationAvatar}>
-          <Avatar person={conversation.person} size={54} styles={styles} />
+          <Avatar
+            person={conversation.person}
+            size={54}
+            styles={styles}
+            colors={colors}
+          />
           {isOnline ? <View style={styles.avatarOnlineDot} /> : null}
         </View>
         <View style={styles.conversationCopy}>
@@ -3594,30 +3953,68 @@ function Avatar({
   person,
   size,
   styles,
+  colors,
 }: {
   person: ChatPerson;
   size: number;
   styles: ChatStyles;
+  colors: SystemColors;
 }) {
-  return person.image ? (
-    <Image
-      source={{ uri: person.image }}
-      style={[
-        styles.avatar,
-        { width: size, height: size, borderRadius: size / 2 },
-      ]}
-    />
-  ) : (
+  const [isLoading, setIsLoading] = useState(Boolean(person.image));
+
+  useEffect(() => {
+    setIsLoading(Boolean(person.image));
+  }, [person.image]);
+
+  return (
     <View
       style={[
         styles.avatar,
-        styles.avatarPlaceholder,
-        { width: size, height: size, borderRadius: size / 2 },
+        {
+          width: size,
+          height: size,
+          borderRadius: size / 2,
+          overflow: "hidden",
+          alignItems: "center",
+          justifyContent: "center",
+          backgroundColor: colors.surfaceSecondary,
+        },
       ]}
     >
-      <Text style={styles.avatarInitial}>
-        {person.name.trim().slice(0, 1).toUpperCase()}
-      </Text>
+      {person.image ? (
+        <>
+          <Image
+            source={{ uri: person.image }}
+            onLoadStart={() => setIsLoading(true)}
+            onLoadEnd={() => setIsLoading(false)}
+            style={{ width: size, height: size, borderRadius: size / 2 }}
+          />
+          {isLoading ? (
+            <View
+              style={[
+                StyleSheet.absoluteFill,
+                {
+                  alignItems: "center",
+                  justifyContent: "center",
+                  backgroundColor: `${colors.background}B8`,
+                },
+              ]}
+            >
+              <VeyraLoader
+                size={Math.max(14, Math.min(22, size * 0.4))}
+                imageWidth={Math.max(12, size * 0.72)}
+                imageHeight={Math.max(12, size * 0.72)}
+                imageMarginBottom={0}
+                loaderShown={false}
+              />
+            </View>
+          ) : null}
+        </>
+      ) : (
+        <Text style={styles.avatarInitial}>
+          {person.name.trim().slice(0, 1).toUpperCase()}
+        </Text>
+      )}
     </View>
   );
 }
@@ -3657,35 +4054,42 @@ function AttachmentView({
 }) {
   if (attachment.kind === "image") {
     return (
-      <Pressable
-        accessibilityRole="button"
-        accessibilityLabel="View shared image"
-        onPress={() => onPreview({ ...attachment, kind: "image" })}
-      >
-        <ImageMessageThumbnail
-          uri={attachment.url}
-          style={styles.attachmentImage}
-          styles={styles}
-        />
-      </Pressable>
+      <View style={styles.mediaBubble}>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel="View shared image"
+          onPress={() => onPreview({ ...attachment, kind: "image" })}
+          style={styles.mediaImagePressable}
+        >
+          <ImageMessageThumbnail
+            uri={attachment.url}
+            style={styles.attachmentImage}
+            styles={styles}
+          />
+        </Pressable>
+        <MediaActionsButton styles={styles} onPress={onOpenMessageActions} />
+      </View>
     );
   }
   if (attachment.kind === "video") {
     return (
-      <Pressable
-        accessibilityRole="button"
-        accessibilityLabel="Play shared video"
-        onPress={() => onPreview({ ...attachment, kind: "video" })}
-        style={styles.videoAttachment}
-      >
-        <VideoMessageThumbnail
-          attachment={{ ...attachment, kind: "video" }}
-          styles={styles}
-        />
-        <View style={styles.videoPlayButton}>
-          <Play color="#FFFFFF" fill="#FFFFFF" size={23} />
-        </View>
-      </Pressable>
+      <View style={styles.mediaBubble}>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel="Play shared video"
+          onPress={() => onPreview({ ...attachment, kind: "video" })}
+          style={styles.videoAttachment}
+        >
+          <VideoMessageThumbnail
+            attachment={{ ...attachment, kind: "video" }}
+            styles={styles}
+          />
+          <View style={styles.videoPlayButton}>
+            <Play color="#FFFFFF" fill="#FFFFFF" size={23} />
+          </View>
+        </Pressable>
+        <MediaActionsButton styles={styles} onPress={onOpenMessageActions} />
+      </View>
     );
   }
   return (
@@ -3696,6 +4100,26 @@ function AttachmentView({
       styles={styles}
       onOpenMessageActions={onOpenMessageActions}
     />
+  );
+}
+
+function MediaActionsButton({
+  styles,
+  onPress,
+}: {
+  styles: ChatStyles;
+  onPress: () => void;
+}) {
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel="Media message options"
+      hitSlop={6}
+      onPress={onPress}
+      style={styles.mediaActionsButton}
+    >
+      <ChevronDown color="#FFFFFF" size={17} />
+    </Pressable>
   );
 }
 
@@ -3744,7 +4168,7 @@ function ViewOnceAttachment({
         ) : expired ? (
           <X color={colors.textMuted} size={16} strokeWidth={2.5} />
         ) : (
-          <Text style={[styles.viewOnceBadgeText, { color: "#331B1D" }]}>
+          <Text style={[styles.viewOnceBadgeText, { color: "#252642" }]}>
             1
           </Text>
         )}
@@ -3888,7 +4312,7 @@ function ViewOnceSendPreview({
                   loaderShown={false}
                 />
               ) : (
-                <Text style={{ color: "#331B1D" }}>Send · 1</Text>
+                <Text style={{ color: "#252642" }}>Send · 1</Text>
               )}
             </Pressable>
           </View>
@@ -3982,7 +4406,7 @@ function VoiceRecordingPreview({
                 >
                   <Text
                     style={{
-                      color: "#331B1D",
+                      color: "#252642",
                       fontSize: 11,
                       fontWeight: "800",
                     }}
@@ -4065,7 +4489,7 @@ function VoiceRecordingPreview({
                 loaderShown={false}
               />
             ) : (
-              <Text style={{ color: "#331B1D" }}>Send</Text>
+              <Text style={{ color: "#252642" }}>Send</Text>
             )}
           </Pressable>
         </View>
@@ -4086,6 +4510,202 @@ function SendVideoPreview({ uri }: { uri: string }) {
   );
 }
 
+function MediaDraftPreview({
+  attachments,
+  currentIndex,
+  visible,
+  colors,
+  isSending,
+  onNavigate,
+  onCaptionChange,
+  onToggleViewOnce,
+  onMove,
+  onRemove,
+  onClose,
+  onSend,
+}: {
+  attachments: MediaDraft[];
+  currentIndex: number;
+  visible: boolean;
+  colors: SystemColors;
+  isSending: boolean;
+  onNavigate: (index: number) => void;
+  onCaptionChange: (id: string, caption: string) => void;
+  onToggleViewOnce: (id: string) => void;
+  onMove: (direction: -1 | 1) => void;
+  onRemove: () => void;
+  onClose: () => void;
+  onSend: () => void;
+}) {
+  const attachment = attachments[currentIndex];
+  if (!attachment) return null;
+
+  return (
+    <Modal
+      visible={visible}
+      animationType="slide"
+      statusBarTranslucent
+      onRequestClose={onClose}
+    >
+      <KeyboardAvoidingView
+        behavior={Platform.OS === "ios" ? "padding" : undefined}
+        style={[previewStyles.draftPreviewScreen, { backgroundColor: "#11121F" }]}
+      >
+        <View style={previewStyles.draftPreviewHeader}>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Close attachment preview"
+            onPress={onClose}
+            style={previewStyles.closeButton}
+          >
+            <X color="#FFFFFF" size={24} />
+          </Pressable>
+          <Text style={previewStyles.draftPreviewCount}>
+            {currentIndex + 1} / {attachments.length}
+          </Text>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={`Remove attachment ${currentIndex + 1}`}
+            disabled={isSending}
+            onPress={onRemove}
+            style={previewStyles.closeButton}
+          >
+            <X color="#FFFFFF" size={22} />
+          </Pressable>
+        </View>
+        <GallerySwipeArea
+          enabled={attachments.length > 1}
+          currentIndex={currentIndex}
+          itemCount={attachments.length}
+          onNavigate={onNavigate}
+          renderItem={(index) => {
+            const item = attachments[index];
+            if (!item) return null;
+            return item.kind === "image" ? (
+              <Image
+                accessibilityLabel={`Attachment preview ${index + 1}`}
+                source={{ uri: item.uri }}
+                resizeMode="contain"
+                style={previewStyles.image}
+              />
+            ) : (
+              <SendVideoPreview uri={item.uri} />
+            );
+          }}
+          style={previewStyles.draftGalleryArea}
+        />
+        {attachments.length > 1 ? (
+          <GalleryControls
+            currentIndex={currentIndex}
+            total={attachments.length}
+            onNavigate={onNavigate}
+          />
+        ) : null}
+        <View
+          style={[
+            previewStyles.draftPreviewFooter,
+            { backgroundColor: colors.surface },
+          ]}
+        >
+          <TextInput
+            accessibilityLabel={`Caption for attachment ${currentIndex + 1}`}
+            editable={!isSending}
+            maxLength={300}
+            multiline
+            onChangeText={(caption) => onCaptionChange(attachment.id, caption)}
+            placeholder="Add a caption"
+            placeholderTextColor={colors.textMuted}
+            value={attachment.caption}
+            style={[
+              previewStyles.draftCaptionInput,
+              { color: colors.text, borderColor: colors.border },
+            ]}
+          />
+          <View style={previewStyles.draftPreviewActions}>
+            <Pressable
+              accessibilityRole="switch"
+              accessibilityState={{ checked: attachment.viewOnce }}
+              accessibilityLabel="Send this attachment as View Once"
+              disabled={isSending}
+              onPress={() => onToggleViewOnce(attachment.id)}
+              style={[
+                previewStyles.draftActionButton,
+                { borderColor: colors.border },
+              ]}
+            >
+              <Eye
+                color={attachment.viewOnce ? CHAT_ACCENT : colors.textSecondary}
+                size={17}
+              />
+              <Text
+                style={{
+                  color: attachment.viewOnce ? CHAT_ACCENT : colors.text,
+                }}
+              >
+                {attachment.viewOnce ? "View Once" : "Keep normal"}
+              </Text>
+            </Pressable>
+            <View style={previewStyles.draftReorderActions}>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Move attachment earlier"
+                disabled={isSending || currentIndex === 0}
+                onPress={() => onMove(-1)}
+                style={[
+                  previewStyles.draftIconButton,
+                  { borderColor: colors.border },
+                ]}
+              >
+                <ChevronLeft color={colors.text} size={19} />
+              </Pressable>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Move attachment later"
+                disabled={
+                  isSending || currentIndex === attachments.length - 1
+                }
+                onPress={() => onMove(1)}
+                style={[
+                  previewStyles.draftIconButton,
+                  { borderColor: colors.border },
+                ]}
+              >
+                <ChevronRight color={colors.text} size={19} />
+              </Pressable>
+            </View>
+            <Pressable
+              accessibilityRole="button"
+              disabled={isSending}
+              onPress={onSend}
+              style={[
+                previewStyles.draftSendButton,
+                { backgroundColor: CHAT_ACCENT },
+              ]}
+            >
+              {isSending ? (
+                <VeyraLoader
+                  size={14}
+                  imageWidth={16}
+                  imageHeight={16}
+                  imageMarginBottom={0}
+                  loaderShown={false}
+                />
+              ) : (
+                <>
+                  <Send color="#252642" size={17} />
+                  <Text style={previewStyles.draftSendText}>
+                    Send {attachments.length > 1 ? `(${attachments.length})` : ""}
+                  </Text>
+                </>
+              )}
+            </Pressable>
+          </View>
+        </View>
+      </KeyboardAvoidingView>
+    </Modal>
+  );
+}
+
 function GroupedAttachmentView({
   messageId,
   attachments,
@@ -4093,6 +4713,7 @@ function GroupedAttachmentView({
   openingAttachmentKey,
   colors,
   styles,
+  onOpenMessageActions,
   onPreview,
   onOpenViewOnce,
 }: {
@@ -4102,11 +4723,12 @@ function GroupedAttachmentView({
   openingAttachmentKey: string | null;
   colors: SystemColors;
   styles: ChatStyles;
+  onOpenMessageActions: () => void;
   onPreview: (attachment: PreviewAttachment, index: number) => void;
   onOpenViewOnce: (attachment: ChatAttachment) => void;
 }) {
   return (
-    <View style={styles.groupedAttachmentGrid}>
+    <View style={styles.groupedAttachmentFrame}>
       {attachments.map((attachment, index) => {
         if (attachment.kind === "audio") return null;
         const isVideo = attachment.kind === "video";
@@ -4155,7 +4777,7 @@ function GroupedAttachmentView({
                     ]}
                   >
                     <Text
-                      style={[styles.viewOnceBadgeText, { color: "#331B1D" }]}
+                      style={[styles.viewOnceBadgeText, { color: "#252642" }]}
                     >
                       1
                     </Text>
@@ -4200,7 +4822,17 @@ function GroupedAttachmentView({
                 accessibilityLabel={
                   isVideo ? "Play shared video" : "View shared image"
                 }
-                onPress={() => onPreview(preview, index)}
+                onPress={() => {
+                  const galleryIndex = attachments
+                    .slice(0, index)
+                    .filter(
+                      (item) =>
+                        !item.viewOnce &&
+                        (item.kind === "image" || item.kind === "video"),
+                    )
+                    .length;
+                  onPreview(preview, galleryIndex);
+                }}
                 style={styles.groupedAttachmentItem}
               >
                 {isVideo ? (
@@ -4236,6 +4868,10 @@ function GroupedAttachmentView({
           </View>
         );
       })}
+      <MediaActionsButton
+        styles={styles}
+        onPress={onOpenMessageActions}
+      />
     </View>
   );
 }
@@ -4382,12 +5018,14 @@ function AttachmentPreview({
   currentIndex,
   onNavigate,
   onClose,
+  colors,
 }: {
   attachment: PreviewAttachment;
   gallery: PreviewAttachment[];
   currentIndex: number;
   onNavigate: (index: number) => void;
   onClose: () => void;
+  colors: SystemColors;
 }) {
   if (attachment.viewOnce) {
     return (
@@ -4395,7 +5033,10 @@ function AttachmentPreview({
     );
   }
   if (attachment.kind === "audio") return null;
-  const canNavigate = gallery.length > 1;
+  const attachments = gallery.length > 0 ? gallery : [attachment];
+  const selectedIndex = gallery.length > 0 ? currentIndex : 0;
+  const selectedAttachment = attachments[selectedIndex] ?? attachment;
+  const canNavigate = attachments.length > 1;
   return (
     <Modal
       visible
@@ -4406,18 +5047,11 @@ function AttachmentPreview({
       <View style={previewStyles.screen}>
         <GallerySwipeArea
           enabled={canNavigate}
-          currentIndex={currentIndex}
-          itemCount={gallery.length}
-          onSwipe={(direction) =>
-            onNavigate(
-              Math.max(
-                0,
-                Math.min(gallery.length - 1, currentIndex + direction),
-              ),
-            )
-          }
+          currentIndex={selectedIndex}
+          itemCount={attachments.length}
+          onNavigate={onNavigate}
           renderItem={(index) => {
-            const item = gallery[index];
+            const item = attachments[index];
             return item ? (
               <GalleryPreviewItem
                 attachment={item}
@@ -4425,12 +5059,32 @@ function AttachmentPreview({
               />
             ) : null;
           }}
-          style={previewStyles.galleryArea}
+          style={[
+            previewStyles.galleryArea,
+            !selectedAttachment.caption && { bottom: 0 },
+          ]}
         />
+        {selectedAttachment.caption ? (
+          <View
+            style={[
+              previewStyles.galleryCaption,
+              { backgroundColor: `${colors.background}E8` },
+            ]}
+          >
+            <Text
+              style={[
+                previewStyles.galleryCaptionText,
+                { color: colors.text },
+              ]}
+            >
+              {selectedAttachment.caption}
+            </Text>
+          </View>
+        ) : null}
         {canNavigate ? (
           <GalleryControls
-            currentIndex={currentIndex}
-            total={gallery.length}
+            currentIndex={selectedIndex}
+            total={attachments.length}
             onNavigate={onNavigate}
           />
         ) : null}
@@ -4451,99 +5105,57 @@ function GallerySwipeArea({
   enabled,
   currentIndex,
   itemCount,
-  onSwipe,
+  onNavigate,
   style,
   renderItem,
 }: {
   enabled: boolean;
   currentIndex: number;
   itemCount: number;
-  onSwipe: (direction: -1 | 1) => void;
+  onNavigate: (index: number) => void;
   style: StyleProp<ViewStyle>;
   renderItem: (index: number) => ReactNode;
 }) {
   const width = Dimensions.get("window").width;
-  const translateX = useRef(new Animated.Value(-width)).current;
-  const previousIndex = useRef(currentIndex);
-  const pendingDirection = useRef<-1 | 1 | null>(null);
+  const scrollRef = useRef<ComponentRef<typeof ScrollView>>(null);
 
-  useLayoutEffect(() => {
-    if (previousIndex.current === currentIndex) return;
-    const direction = currentIndex > previousIndex.current ? 1 : -1;
-    const wasSwiped = pendingDirection.current !== null;
-    pendingDirection.current = null;
-    previousIndex.current = currentIndex;
-    if (wasSwiped) {
-      translateX.setValue(-width);
-    } else {
-      translateX.setValue(-width + direction * width);
-      Animated.spring(translateX, {
-        toValue: -width,
-        speed: 20,
-        bounciness: 4,
-        useNativeDriver: true,
-      }).start();
-    }
-  }, [currentIndex, translateX, width]);
+  useEffect(() => {
+    scrollRef.current?.scrollTo({
+      x: width * currentIndex,
+      animated: true,
+    });
+  }, [currentIndex, width]);
 
-  const responder = useMemo(
-    () =>
-      PanResponder.create({
-        onMoveShouldSetPanResponder: (_event, gesture) =>
-          enabled &&
-          Math.abs(gesture.dx) > 24 &&
-          Math.abs(gesture.dx) > Math.abs(gesture.dy) * 1.25,
-        onPanResponderMove: (_event, gesture) => {
-          translateX.setValue(-width + gesture.dx);
-        },
-        onPanResponderRelease: (_event, gesture) => {
-          const direction =
-            gesture.dx <= -45 ? 1 : gesture.dx >= 45 ? -1 : null;
-          const nextIndex =
-            direction === null ? currentIndex : currentIndex + direction;
-          if (direction !== null && nextIndex >= 0 && nextIndex < itemCount) {
-            pendingDirection.current = direction;
-            Animated.timing(translateX, {
-              toValue: -width - direction * width,
-              duration: 170,
-              easing: Easing.out(Easing.cubic),
-              useNativeDriver: true,
-            }).start(({ finished }) => {
-              if (finished) onSwipe(direction);
-            });
-          } else {
-            Animated.spring(translateX, {
-              toValue: -width,
-              speed: 20,
-              bounciness: 4,
-              useNativeDriver: true,
-            }).start();
-          }
-        },
-      }),
-    [currentIndex, enabled, itemCount, onSwipe, translateX, width],
-  );
   return (
-    <View {...responder.panHandlers} style={[style, { overflow: "hidden" }]}>
-      <Animated.View
-        style={[
-          previewStyles.galleryTrack,
-          {
-            width: width * 3,
-            transform: [{ translateX }],
-          },
-        ]}
-      >
-        {[-1, 0, 1].map((offset) => {
-          const index = currentIndex + offset;
-          return (
-            <View key={offset} style={[previewStyles.galleryPage, { width }]}>
-              {index >= 0 && index < itemCount ? renderItem(index) : null}
-            </View>
-          );
-        })}
-      </Animated.View>
-    </View>
+    <ScrollView
+      ref={scrollRef}
+      horizontal
+      pagingEnabled
+      bounces={false}
+      scrollEnabled={enabled}
+      showsHorizontalScrollIndicator={false}
+      contentOffset={{ x: width * currentIndex, y: 0 }}
+      onMomentumScrollEnd={(event) => {
+        const nextIndex = Math.max(
+          0,
+          Math.min(
+            itemCount - 1,
+            Math.round(event.nativeEvent.contentOffset.x / width),
+          ),
+        );
+        if (nextIndex !== currentIndex) onNavigate(nextIndex);
+      }}
+      style={[style, { overflow: "hidden" }]}
+    >
+      {Array.from({ length: itemCount }, (_, index) => (
+        <View
+          key={`gallery-page-${index}`}
+          style={[previewStyles.galleryPage, { width }]}
+        >
+          {renderItem(index)}
+        </View>
+      ))}
+    </ScrollView>
   );
 }
 
@@ -4926,9 +5538,9 @@ function AudioAttachment({
             loaderShown={false}
           />
         ) : status.playing ? (
-          <Pause color={isMine ? "#331B1D" : CHAT_ACCENT} size={19} />
+          <Pause color={isMine ? "#252642" : CHAT_ACCENT} size={19} />
         ) : (
-          <Play color={isMine ? "#331B1D" : CHAT_ACCENT} size={19} />
+          <Play color={isMine ? "#252642" : CHAT_ACCENT} size={19} />
         )}
       </Pressable>
       <View style={styles.audioPlaybackInfo}>
@@ -4973,7 +5585,7 @@ function AudioAttachment({
         <Text
           style={[
             styles.audioSpeedText,
-            { color: isMine ? "#331B1D" : colors.textSecondary },
+            { color: isMine ? "#252642" : colors.textSecondary },
           ]}
         >
           {playbackRate}x
@@ -4987,7 +5599,7 @@ function AudioAttachment({
           style={styles.audioActionsButton}
         >
           <ChevronDown
-            color={isMine ? "#331B1D" : colors.textSecondary}
+            color={isMine ? "#252642" : colors.textSecondary}
             size={17}
           />
         </Pressable>
@@ -5142,14 +5754,102 @@ const previewStyles = StyleSheet.create({
     position: "absolute",
     top: 0,
     right: 0,
+    bottom: 92,
+    left: 0,
+  },
+  galleryCaption: {
+    position: "absolute",
+    right: 0,
     bottom: 0,
     left: 0,
+    minHeight: 92,
+    justifyContent: "center",
+    paddingHorizontal: 20,
+    paddingTop: 16,
+    paddingBottom: 28,
+  },
+  galleryCaptionText: {
+    fontSize: 15,
+    lineHeight: 21,
+    textAlign: "center",
+  },
+  draftPreviewScreen: {
+    flex: 1,
+  },
+  draftPreviewHeader: {
+    zIndex: 2,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    paddingHorizontal: 16,
+    paddingTop: 48,
+    paddingBottom: 8,
+  },
+  draftPreviewCount: {
+    color: "#FFFFFF",
+    fontSize: 14,
+    fontWeight: "700",
+  },
+  draftGalleryArea: {
+    flex: 1,
+  },
+  draftPreviewFooter: {
+    paddingHorizontal: 16,
+    paddingTop: 14,
+    paddingBottom: 28,
+    gap: 12,
+  },
+  draftCaptionInput: {
+    minHeight: 48,
+    maxHeight: 100,
+    borderWidth: 1,
+    borderRadius: 12,
+    paddingHorizontal: 13,
+    paddingVertical: 11,
+    fontSize: 14,
+  },
+  draftPreviewActions: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+  },
+  draftActionButton: {
+    minHeight: 42,
+    flex: 1,
+    flexDirection: "row",
     alignItems: "center",
     justifyContent: "center",
+    gap: 7,
+    borderWidth: 1,
+    borderRadius: 12,
+    paddingHorizontal: 8,
   },
-  galleryTrack: {
-    height: "100%",
+  draftReorderActions: {
     flexDirection: "row",
+    gap: 6,
+  },
+  draftIconButton: {
+    width: 40,
+    height: 42,
+    alignItems: "center",
+    justifyContent: "center",
+    borderWidth: 1,
+    borderRadius: 12,
+  },
+  draftSendButton: {
+    minWidth: 84,
+    height: 42,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 6,
+    borderRadius: 12,
+    paddingHorizontal: 10,
+  },
+  draftSendText: {
+    color: "#252642",
+    fontSize: 12,
+    fontWeight: "700",
   },
   galleryPage: {
     height: "100%",
@@ -6526,11 +7226,16 @@ const createStyles = (colors: SystemColors) =>
       fontSize: 20,
       paddingHorizontal: 4,
     },
+    filtersScroll: {
+      flexGrow: 0,
+      flexShrink: 0,
+      marginTop: 12,
+      marginBottom: 9,
+    },
     filters: {
       flexDirection: "row",
       gap: 7,
-      marginTop: 12,
-      marginBottom: 9,
+      paddingRight: 4,
     },
     filterButton: {
       minWidth: 38,
@@ -6546,17 +7251,24 @@ const createStyles = (colors: SystemColors) =>
     filterButtonActive: {
       backgroundColor: CHAT_ACCENT,
     },
+    momentsFilterButton: {
+      borderWidth: 1,
+      borderColor: "#D77A90",
+      backgroundColor: "#38263D",
+    },
     filterCount: {
       color: colors.textSecondary,
       fontSize: 9,
       fontWeight: "700",
     },
     filterCountActive: {
-      color: "#331B1D",
+      color: "#252642",
     },
     conversationList: {
-      flexGrow: 1,
       paddingBottom: 12,
+    },
+    conversationScroll: {
+      flex: 1,
     },
     onlinePeopleRow: {
       minHeight: 43,
@@ -6804,7 +7516,7 @@ const createStyles = (colors: SystemColors) =>
       backgroundColor: CHAT_ACCENT,
     },
     retryText: {
-      color: "#331B1D",
+      color: "#252642",
       fontSize: 11,
       fontWeight: "700",
     },
@@ -7111,31 +7823,34 @@ const createStyles = (colors: SystemColors) =>
       lineHeight: 20,
     },
     messageBodyMine: {
-      color: "#331B1D",
+      color: "#252642",
     },
     deletedMessageNotice: {
       color: colors.textSecondary,
       fontSize: 12,
       fontStyle: "italic",
     },
-    groupedAttachmentGrid: {
-      width: 224,
+    groupedAttachmentFrame: {
+      position: "relative",
+      width: 230,
       flexDirection: "row",
       flexWrap: "wrap",
-      gap: 5,
+      gap: 6,
       marginBottom: 3,
     },
     groupedAttachmentItem: {
-      width: 108,
-      height: 92,
+      width: 112,
+      height: 100,
       overflow: "hidden",
       alignItems: "center",
       justifyContent: "center",
-      borderRadius: 10,
+      borderWidth: StyleSheet.hairlineWidth,
+      borderColor: "rgba(255,255,255,0.2)",
+      borderRadius: 14,
       backgroundColor: colors.surface,
     },
     groupedMediaTile: {
-      width: 108,
+      width: 112,
     },
     groupedViewOnceTile: {
       gap: 7,
@@ -7167,6 +7882,32 @@ const createStyles = (colors: SystemColors) =>
     groupedAttachmentImage: {
       width: "100%",
       height: "100%",
+    },
+    mediaBubble: {
+      position: "relative",
+      alignSelf: "flex-start",
+      marginBottom: 5,
+      borderRadius: 16,
+    },
+    mediaImagePressable: {
+      overflow: "hidden",
+      borderWidth: StyleSheet.hairlineWidth,
+      borderColor: "rgba(255,255,255,0.3)",
+      borderRadius: 16,
+    },
+    mediaActionsButton: {
+      position: "absolute",
+      top: 7,
+      right: 7,
+      zIndex: 2,
+      width: 32,
+      height: 32,
+      alignItems: "center",
+      justifyContent: "center",
+      borderWidth: StyleSheet.hairlineWidth,
+      borderColor: "rgba(255,255,255,0.42)",
+      borderRadius: 16,
+      backgroundColor: "rgba(19,20,34,0.72)",
     },
     mediaLoadingContainer: {
       position: "relative",
@@ -7230,13 +7971,12 @@ const createStyles = (colors: SystemColors) =>
       fontWeight: "600",
     },
     messageReactionTextSelected: {
-      color: "#331B1D",
+      color: "#252642",
     },
     attachmentImage: {
-      width: 220,
+      width: 230,
       height: 190,
-      borderRadius: 12,
-      marginBottom: 5,
+      borderRadius: 16,
     },
     viewOnceBubble: {
       minWidth: 225,
@@ -7288,25 +8028,26 @@ const createStyles = (colors: SystemColors) =>
       borderRadius: 18,
     },
     videoAttachment: {
-      width: 210,
-      height: 150,
+      width: 230,
+      height: 160,
       overflow: "hidden",
       alignItems: "center",
       justifyContent: "center",
-      borderRadius: 12,
-      marginBottom: 5,
+      borderWidth: StyleSheet.hairlineWidth,
+      borderColor: "rgba(255,255,255,0.2)",
+      borderRadius: 16,
       backgroundColor: colors.surface,
     },
     videoPlayButton: {
-      width: 52,
-      height: 52,
+      width: 56,
+      height: 56,
       alignItems: "center",
       justifyContent: "center",
       paddingLeft: 3,
-      borderRadius: 26,
-      backgroundColor: "rgba(0,0,0,0.58)",
+      borderRadius: 28,
+      backgroundColor: "rgba(19,20,34,0.72)",
       borderWidth: 1,
-      borderColor: "rgba(255,255,255,0.72)",
+      borderColor: "rgba(255,255,255,0.82)",
     },
     audioAttachment: {
       minWidth: 230,
@@ -7443,8 +8184,9 @@ const createStyles = (colors: SystemColors) =>
     },
     mediaDraftHeader: {
       flexDirection: "row",
+      flexWrap: "wrap",
       alignItems: "center",
-      justifyContent: "space-between",
+      gap: 8,
       paddingHorizontal: 4,
       marginBottom: 7,
     },
@@ -7452,7 +8194,16 @@ const createStyles = (colors: SystemColors) =>
       fontSize: 12,
       fontWeight: "700",
     },
+    mediaDraftReviewButton: {
+      paddingHorizontal: 5,
+      paddingVertical: 3,
+    },
+    mediaDraftReviewText: {
+      fontSize: 11,
+      fontWeight: "700",
+    },
     mediaDraftStatus: {
+      marginLeft: "auto",
       fontSize: 10,
     },
     mediaDraftProgressTrack: {
@@ -7976,7 +8727,7 @@ const createStyles = (colors: SystemColors) =>
       backgroundColor: CHAT_ACCENT,
     },
     safetyConfirmText: {
-      color: "#331B1D",
+      color: "#252642",
       fontSize: 12,
       fontWeight: "700",
     },

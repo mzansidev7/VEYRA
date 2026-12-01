@@ -38,7 +38,7 @@ import {
   type ChemistryQuestionProgress,
   type ChemistrySession,
 } from "../../data/chemistry";
-import type { SystemColors } from "../../systemColors";
+import { brandColors, type SystemColors } from "../../systemColors";
 
 type Props = {
   userId: string;
@@ -56,7 +56,7 @@ const CHAPTERS = [
     description: "Discover the small things that make someone special.",
     start: 1,
     end: 3,
-    color: "#C9BCE5",
+    color: brandColors.accent,
   },
   {
     number: "02",
@@ -64,7 +64,7 @@ const CHAPTERS = [
     description: "Explore experiences, perspectives and personality.",
     start: 4,
     end: 6,
-    color: "#DDA8B8",
+    color: brandColors.magenta,
   },
   {
     number: "03",

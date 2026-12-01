@@ -15,9 +15,9 @@ import {
   type SupportCategory,
   type SupportTicketSummary,
 } from "../../data/support";
-import type { SystemColors } from "../../systemColors";
+import { brandColors, type SystemColors } from "../../systemColors";
 
-const SUPPORT_ACCENT = "#E98B78";
+const SUPPORT_ACCENT = brandColors.accent;
 
 const categories: { value: SupportCategory; label: string }[] = [
   { value: "account", label: "Account" },
@@ -418,7 +418,7 @@ function createStyles(colors: SystemColors) {
       borderColor: SUPPORT_ACCENT,
     },
     categoryText: { color: colors.textSecondary, fontSize: 12 },
-    categoryTextSelected: { color: "#331B1D", fontWeight: "600" },
+    categoryTextSelected: { color: "#252642", fontWeight: "600" },
     input: {
       backgroundColor: colors.inputBackground,
       borderColor: colors.border,
@@ -461,7 +461,7 @@ function createStyles(colors: SystemColors) {
       paddingHorizontal: 16,
     },
     submitText: {
-      color: "#331B1D",
+      color: "#252642",
       fontSize: 14,
       fontWeight: "700",
     },
