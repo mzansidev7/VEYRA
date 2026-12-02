@@ -6,5 +6,17 @@ verify_jwt = false
 [functions.moments]
 verify_jwt = false
 
+[functions.paystack-checkout]
+verify_jwt = false
+
+[functions.paystack-webhook]
+verify_jwt = false
+
+[functions.paystack-return]
+verify_jwt = false
+
+[functions.paystack-cancel-subscription]
+verify_jwt = false
+
 [auth.email]
 enable_confirmations = false

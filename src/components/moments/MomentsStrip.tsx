@@ -1,12 +1,14 @@
-import { useEffect, useState } from "react";
+import { createElement, useEffect, useState } from "react";
 import {
   Image,
   Pressable,
+  Platform,
   ScrollView,
   StyleSheet,
   Text,
   View,
 } from "react-native";
+import Svg, { Circle } from "react-native-svg";
 import { Plus, Sparkles, UserRound } from "lucide-react-native";
 import type { SystemColors } from "../../systemColors";
 
@@ -18,8 +20,8 @@ export type MomentPreview = {
   id: string;
   displayName: string;
   avatarUrl: string | null;
-  hasUnseen: boolean;
-  momentCount?: number;
+  momentCount: number;
+  viewedStatuses: boolean[];
 };
 
 type Props = {
@@ -33,6 +35,27 @@ type Props = {
   onOpenMoment: (moment: MomentPreview) => void;
   onRetry: () => void;
 };
+
+export function MomentStatusRing({
+  viewedStatuses,
+  momentCount,
+  colors,
+  size = 62,
+}: {
+  viewedStatuses: boolean[];
+  momentCount: number;
+  colors: SystemColors;
+  size?: number;
+}) {
+  return (
+    <StatusRing
+      viewedStatuses={viewedStatuses}
+      momentCount={momentCount}
+      colors={colors}
+      size={size}
+    />
+  );
+}
 
 export function MomentsStrip({
   colors,
@@ -72,7 +95,9 @@ export function MomentsStrip({
           <Pressable
             accessibilityRole="button"
             accessibilityLabel={
-              ownMoment ? "View your Moments" : "Create your first Moment"
+              ownMoment
+                ? `View your ${ownMoment.momentCount} Moments`
+                : "Create your first Moment"
             }
             onPress={() =>
               ownMoment ? onOpenMoment(ownMoment) : onCreateMoment()
@@ -86,7 +111,8 @@ export function MomentsStrip({
               avatarUrl={ownMoment?.avatarUrl ?? null}
               displayName="You"
               isOwn
-              hasUnseen={false}
+              viewedStatuses={ownMoment?.viewedStatuses ?? []}
+              momentCount={ownMoment?.momentCount}
               colors={colors}
               styles={styles}
             />
@@ -123,7 +149,9 @@ export function MomentsStrip({
               <Pressable
                 key={moment.id}
                 accessibilityRole="button"
-                accessibilityLabel={`${moment.displayName}'s Moment`}
+                accessibilityLabel={`${moment.displayName}'s Moments, ${
+                  moment.viewedStatuses.filter(Boolean).length
+                } of ${moment.momentCount} seen`}
                 accessibilityHint="Open Moment"
                 onPress={() => onOpenMoment(moment)}
                 style={({ pressed }) => [
@@ -134,7 +162,8 @@ export function MomentsStrip({
                 <MomentAvatar
                   avatarUrl={moment.avatarUrl}
                   displayName={moment.displayName}
-                  hasUnseen={moment.hasUnseen}
+                  viewedStatuses={moment.viewedStatuses}
+                  momentCount={moment.momentCount}
                   colors={colors}
                   styles={styles}
                 />
@@ -173,19 +202,22 @@ export function MomentsStrip({
 function MomentAvatar({
   avatarUrl,
   displayName,
-  hasUnseen,
+  viewedStatuses,
+  momentCount,
   isOwn = false,
   colors,
   styles,
 }: {
   avatarUrl: string | null;
   displayName: string;
-  hasUnseen: boolean;
+  viewedStatuses: boolean[];
+  momentCount?: number;
   isOwn?: boolean;
   colors: SystemColors;
   styles: ReturnType<typeof createStyles>;
 }) {
   const [imageFailed, setImageFailed] = useState(false);
+  const hasMoments = (momentCount ?? 0) > 0;
   useEffect(() => setImageFailed(false), [avatarUrl]);
 
   return (
@@ -193,12 +225,18 @@ function MomentAvatar({
       style={[
         styles.avatarRing,
         {
-          borderColor:
-            isOwn || hasUnseen ? MOMENTS_ROSE : colors.border,
-          borderStyle: isOwn ? "dashed" : "solid",
+          borderColor: isOwn && !hasMoments ? colors.brandViolet : "transparent",
+          borderStyle: isOwn && !hasMoments ? "dashed" : "solid",
         },
       ]}
     >
+      {!isOwn || hasMoments ? (
+        <StatusRing
+          viewedStatuses={viewedStatuses}
+          momentCount={momentCount}
+          colors={colors}
+        />
+      ) : null}
       <View
         style={[
           styles.avatar,
@@ -221,6 +259,101 @@ function MomentAvatar({
         )}
       </View>
     </View>
+  );
+}
+
+function StatusRing({
+  viewedStatuses,
+  momentCount,
+  colors,
+  size = 62,
+}: {
+  viewedStatuses: boolean[];
+  momentCount?: number;
+  colors: SystemColors;
+  size?: number;
+}) {
+  const count = Math.max(1, momentCount ?? viewedStatuses.length);
+  const center = size / 2;
+  const radius = center - 3;
+  const circumference = 2 * Math.PI * radius;
+  const segmentStep = circumference / count;
+  const gap = count > 1 ? Math.min(2.4, segmentStep * 0.25) : 0;
+  const segmentLength = segmentStep - gap;
+
+  return (
+    Platform.OS === "web"
+      ? (
+        createElement(
+          "svg",
+          {
+            width: size,
+            height: size,
+            viewBox: `0 0 ${size} ${size}`,
+            style: {
+              position: "absolute",
+              left: -2,
+              top: -2,
+              pointerEvents: "none",
+            },
+          },
+          ...Array.from({ length: count }, (_, index) => {
+            const isViewed = viewedStatuses[index] ?? false;
+            return createElement("circle", {
+              key: `moment-status-segment-${index}`,
+              cx: center,
+              cy: center,
+              r: radius,
+              fill: "none",
+              stroke: isViewed
+                ? colors.textMuted
+                : index % 2 === 0
+                  ? colors.brandViolet
+                  : colors.brandMagenta,
+              strokeWidth: 2.6,
+              strokeDasharray: `${segmentLength} ${circumference - segmentLength}`,
+              strokeDashoffset: -index * segmentStep,
+              strokeLinecap: "round",
+              transform: `rotate(-90 ${center} ${center})`,
+            });
+          }),
+        )
+      )
+      : (
+        <Svg
+          pointerEvents="none"
+          width={size}
+          height={size}
+          style={{ position: "absolute", left: -2, top: -2 }}
+          viewBox={`0 0 ${size} ${size}`}
+        >
+          {Array.from({ length: count }, (_, index) => {
+            const isViewed = viewedStatuses[index] ?? false;
+            const stroke = isViewed
+              ? colors.textMuted
+              : index % 2 === 0
+                ? colors.brandViolet
+                : colors.brandMagenta;
+            return (
+              <Circle
+                key={`moment-status-segment-${index}`}
+                cx={center}
+                cy={center}
+                r={radius}
+                fill="none"
+                stroke={stroke}
+                strokeWidth={2.6}
+                strokeDasharray={`${segmentLength} ${circumference - segmentLength}`}
+                strokeDashoffset={-index * segmentStep}
+                strokeLinecap="round"
+                rotation={-90}
+                originX={center}
+                originY={center}
+              />
+            );
+          })}
+        </Svg>
+      )
   );
 }
 
@@ -285,6 +418,7 @@ function createStyles(colors: SystemColors) {
     avatarRing: {
       width: 62,
       height: 62,
+      position: "relative",
       alignItems: "center",
       justifyContent: "center",
       borderWidth: 2,
@@ -318,7 +452,7 @@ function createStyles(colors: SystemColors) {
       borderWidth: 2,
       borderColor: colors.background,
       borderRadius: 11,
-      backgroundColor: MOMENTS_ROSE,
+      backgroundColor: colors.brandMagenta,
     },
     name: {
       width: "100%",

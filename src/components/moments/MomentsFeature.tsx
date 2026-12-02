@@ -1,4 +1,11 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import {
   ActivityIndicator,
   Image,
@@ -18,6 +25,7 @@ import {
 import * as ImagePicker from "expo-image-picker";
 import {
   ChevronLeft,
+  ChevronRight,
   Eye,
   MessageCircle,
   MoreVertical,
@@ -38,14 +46,29 @@ import {
   type SafetyReportReason,
 } from "../../data/privacySettings";
 import {
+  getCachedMomentsFeed,
   getMomentsFeed,
+  getMomentsFeedMemoryCache,
   getMomentsForAuthor,
   getMomentReactions,
   getMomentViewers,
   deleteMoment,
+  getCachedMomentMediaUri,
+  getCachedMomentMediaMemoryUri,
+  getCachedMomentsForAuthor,
+  getCachedMomentsForAuthorMemory,
+  getCachedMomentViewers,
+  getCachedMomentViewersMemory,
   publishMoment,
+  preloadMomentMediaCache,
+  preloadMomentPreviewsCache,
+  preloadMomentViewersCache,
   recordMomentView,
+  saveMomentsFeedCache,
+  saveMomentsForAuthorCache,
+  saveMomentViewersCache,
   setMomentReaction,
+  subscribeToMomentChanges,
   updateMomentAudience,
   type MomentAudience,
   type LocalMomentAsset,
@@ -55,6 +78,8 @@ import {
   type MomentReactionValue,
   type MomentViewerRecord,
 } from "../../data/moments";
+import type { ChatMomentReply } from "../../data/chat";
+import VeyraLoader from "../../reusables/VeyraLoader";
 import type { SystemColors } from "../../systemColors";
 import { MomentsStrip, type MomentPreview } from "./MomentsStrip";
 import { MomentAudienceSelector } from "./MomentAudienceSelector";
@@ -86,11 +111,17 @@ const DEFAULT_MOMENT_AUDIENCE: MomentAudience = {
   members: [],
 };
 
+type MomentDraft = {
+  asset: LocalMomentAsset;
+  caption: string;
+};
+
 export function MomentsFeature({
   userId,
   colors,
   visible,
   onClose,
+  initialAuthor,
   canReplyToAuthor,
   onReplyPrivately,
 }: {
@@ -98,69 +129,285 @@ export function MomentsFeature({
   colors: SystemColors;
   visible: boolean;
   onClose: () => void;
+  initialAuthor?: MomentPreview | null;
   canReplyToAuthor: (authorId: string) => boolean;
-  onReplyPrivately: (authorId: string, message: string) => void;
+  onReplyPrivately: (
+    authorId: string,
+    message: string,
+    momentReply: ChatMomentReply,
+  ) => void;
 }) {
   const styles = createStyles(colors);
   const insets = useSafeAreaInsets();
-  const [authors, setAuthors] = useState<MomentAuthor[]>([]);
-  const [isLoading, setIsLoading] = useState(true);
+  const initialCachedFeed = getMomentsFeedMemoryCache(userId);
+  const [authors, setAuthors] = useState<MomentAuthor[]>(
+    initialCachedFeed ?? [],
+  );
+  const [isLoading, setIsLoading] = useState(initialCachedFeed === null);
   const [feedError, setFeedError] = useState<string | null>(null);
+  const [realtimeError, setRealtimeError] = useState<string | null>(null);
   const [pickerError, setPickerError] = useState<string | null>(null);
-  const [seenAuthors, setSeenAuthors] = useState<Set<string>>(() => new Set());
-  const [draft, setDraft] = useState<LocalMomentAsset | null>(null);
-  const [caption, setCaption] = useState("");
+  const [drafts, setDrafts] = useState<MomentDraft[]>([]);
+  const [activeDraftIndex, setActiveDraftIndex] = useState(0);
   const [isPublishing, setIsPublishing] = useState(false);
   const [publishError, setPublishError] = useState<string | null>(null);
   const [viewerAuthor, setViewerAuthor] = useState<MomentPreview | null>(null);
   const [viewerMoments, setViewerMoments] = useState<Moment[]>([]);
+  const [viewerStartsAtLast, setViewerStartsAtLast] = useState(false);
+  const [isViewerAuthorized, setIsViewerAuthorized] = useState(false);
   const [isViewerVisible, setIsViewerVisible] = useState(false);
   const [isViewerLoading, setIsViewerLoading] = useState(false);
   const [viewerError, setViewerError] = useState<string | null>(null);
   const [isAddMenuVisible, setIsAddMenuVisible] = useState(false);
+  const feedGeneration = useRef(0);
+  const feedRequestId = useRef(0);
+  const hasFeedData = useRef(initialCachedFeed !== null);
+  const authorsRef = useRef(initialCachedFeed ?? []);
+  const hasFreshFeedResponse = useRef(false);
+  const viewerRequestId = useRef(0);
+  const viewerAuthorRef = useRef<MomentPreview | null>(null);
+  const lastAvatarRefreshAt = useRef(Date.now() - MOMENT_FEED_REFRESH_MS);
+  const initialAuthorOpened = useRef<string | null>(null);
+  const realtimeRefreshTimer = useRef<ReturnType<typeof setTimeout> | null>(
+    null,
+  );
 
-  const loadFeed = useCallback(async () => {
-    setIsLoading(true);
-    setFeedError(null);
+  const loadFeed = useCallback(async (
+    background = false,
+    generation = feedGeneration.current,
+  ) => {
+    const requestId = ++feedRequestId.current;
+    if (!background && !hasFeedData.current) setIsLoading(true);
+    if (!background) setFeedError(null);
     try {
-      setAuthors(await getMomentsFeed());
-    } catch (error) {
-      setFeedError(
-        error instanceof Error ? error.message : "Moments could not be loaded.",
+      const nextAuthors = await getMomentsFeed();
+      if (
+        generation !== feedGeneration.current ||
+        requestId !== feedRequestId.current
+      ) return;
+      const currentAuthors = authorsRef.current;
+      const sameFeed = haveSameMomentAuthors(currentAuthors, nextAuthors);
+      const avatarsChanged = currentAuthors.some(
+        (author, index) => author.avatarUrl !== nextAuthors[index]?.avatarUrl,
       );
+      const hasNewAvatar = nextAuthors.some(
+        (author, index) =>
+          currentAuthors[index]?.avatarUrl === null && author.avatarUrl,
+      );
+      if (
+        !sameFeed ||
+        (avatarsChanged &&
+          (hasNewAvatar ||
+            Date.now() - lastAvatarRefreshAt.current >=
+              MOMENT_FEED_REFRESH_MS))
+      ) {
+        lastAvatarRefreshAt.current = Date.now();
+        authorsRef.current = nextAuthors;
+        setAuthors(nextAuthors);
+      }
+      hasFeedData.current = true;
+      hasFreshFeedResponse.current = true;
+      setFeedError(null);
+      void preloadMomentPreviewsCache(userId, nextAuthors);
+      try {
+        await saveMomentsFeedCache(userId, nextAuthors);
+      } catch (cacheError) {
+        console.error("Could not save Moments for quick access.", cacheError);
+        setFeedError(
+          cacheError instanceof Error
+            ? `Moments loaded, but could not be cached: ${cacheError.message}`
+            : "Moments loaded, but could not be cached.",
+        );
+      }
+    } catch (error) {
+      if (
+        generation === feedGeneration.current &&
+        requestId === feedRequestId.current
+      ) {
+        setFeedError(
+          hasFeedData.current
+            ? `Could not refresh Moments. Showing saved Moments. ${
+                error instanceof Error ? error.message : ""
+              }`.trim()
+            : error instanceof Error
+              ? error.message
+              : "Moments could not be loaded.",
+        );
+      }
     } finally {
-      setIsLoading(false);
+      if (
+        generation === feedGeneration.current &&
+        requestId === feedRequestId.current
+      ) setIsLoading(false);
     }
-  }, []);
+  }, [userId]);
+
+  const refreshOpenViewer = useCallback(async () => {
+    const author = viewerAuthorRef.current;
+    if (!author) return;
+    try {
+      const refreshedMoments = await getMomentsForAuthor(author.id);
+      if (viewerAuthorRef.current?.id !== author.id) return;
+      setViewerMoments((currentMoments) =>
+        reconcileMoments(currentMoments, refreshedMoments),
+      );
+      setIsViewerAuthorized(true);
+      setViewerError(null);
+      void saveMomentsForAuthorCache(userId, author.id, refreshedMoments).catch(
+        (cacheError: unknown) => {
+          console.error("Could not save refreshed Moments.", cacheError);
+        },
+      );
+    } catch (error) {
+      if (viewerAuthorRef.current?.id !== author.id) return;
+      setIsViewerAuthorized(false);
+      setViewerError(
+        error instanceof Error
+          ? error.message
+          : "These Moments are no longer available.",
+      );
+    }
+  }, [userId]);
 
   useEffect(() => {
-    void loadFeed();
-    const timer = setInterval(() => void loadFeed(), MOMENT_FEED_REFRESH_MS);
-    return () => clearInterval(timer);
-  }, [loadFeed]);
+    const generation = ++feedGeneration.current;
+    let active = true;
+    const cachedFeed = getMomentsFeedMemoryCache(userId);
+    hasFeedData.current = cachedFeed !== null;
+    hasFreshFeedResponse.current = false;
+    viewerRequestId.current += 1;
+    viewerAuthorRef.current = null;
+    authorsRef.current = cachedFeed ?? [];
+    setAuthors(cachedFeed ?? []);
+    setFeedError(null);
+    setIsLoading(cachedFeed === null);
+    setIsViewerVisible(false);
+    setViewerMoments([]);
+    setViewerAuthor(null);
+    setViewerError(null);
+    void getCachedMomentsFeed(userId)
+      .then((cachedAuthors) => {
+        if (
+          !active ||
+          generation !== feedGeneration.current ||
+          hasFreshFeedResponse.current ||
+          !cachedAuthors
+        ) {
+          return;
+        }
+        authorsRef.current = cachedAuthors;
+        setAuthors(cachedAuthors);
+        hasFeedData.current = true;
+        setIsLoading(false);
+        void preloadMomentPreviewsCache(userId, cachedAuthors);
+      })
+      .catch((cacheError: unknown) => {
+        if (!active || generation !== feedGeneration.current) return;
+        console.error("Could not read the saved Moments feed.", cacheError);
+        setFeedError(
+          cacheError instanceof Error
+            ? `Saved Moments could not be read: ${cacheError.message}`
+            : "Saved Moments could not be read.",
+        );
+      });
+    void loadFeed(true, generation);
+    const timer = setInterval(
+      () => void loadFeed(true, generation),
+      MOMENT_FEED_REFRESH_MS,
+    );
+    return () => {
+      active = false;
+      clearInterval(timer);
+      if (feedGeneration.current === generation) feedGeneration.current += 1;
+    };
+  }, [loadFeed, userId]);
 
-  const ownMoment = authors.find((author) => author.isOwn) ?? null;
-  const moments = authors
-    .filter((author) => !author.isOwn)
-    .map((author) => ({
-      id: author.authorId,
-      displayName: author.displayName,
-      avatarUrl: author.avatarUrl,
-      hasUnseen: !seenAuthors.has(author.authorId),
-      momentCount: author.momentCount,
-    }));
-  const ownPreview = ownMoment
-    ? {
-        id: ownMoment.authorId,
-        displayName: ownMoment.displayName,
-        avatarUrl: ownMoment.avatarUrl,
-        hasUnseen: false,
-        momentCount: ownMoment.momentCount,
+  useEffect(() => {
+    if (!visible) return;
+    const unsubscribe = subscribeToMomentChanges(
+      () => {
+        setRealtimeError(null);
+        if (realtimeRefreshTimer.current) {
+          clearTimeout(realtimeRefreshTimer.current);
+        }
+        realtimeRefreshTimer.current = setTimeout(() => {
+          realtimeRefreshTimer.current = null;
+          void loadFeed(true);
+          void refreshOpenViewer();
+        }, 250);
+      },
+      (error) => {
+        console.error("Moments realtime updates are unavailable.", error);
+        setRealtimeError(
+          "Live updates are temporarily unavailable. Moments will still refresh periodically.",
+        );
+      },
+    );
+    return () => {
+      unsubscribe();
+      if (realtimeRefreshTimer.current) {
+        clearTimeout(realtimeRefreshTimer.current);
+        realtimeRefreshTimer.current = null;
       }
-    : null;
+    };
+  }, [loadFeed, refreshOpenViewer, visible]);
+
+  const ownMoment = useMemo(
+    () => authors.find((author) => author.isOwn) ?? null,
+    [authors],
+  );
+  const moments = useMemo(
+    () =>
+      authors
+        .filter((author) => !author.isOwn)
+        .map((author) => ({
+          id: author.authorId,
+          displayName: author.displayName,
+          avatarUrl: author.avatarUrl,
+          momentCount: author.momentCount,
+          viewedStatuses: author.viewedStatuses,
+        })),
+    [authors],
+  );
+  const ownPreview = useMemo(
+    () =>
+      ownMoment
+        ? {
+            id: ownMoment.authorId,
+            displayName: ownMoment.displayName,
+            avatarUrl: ownMoment.avatarUrl,
+            momentCount: ownMoment.momentCount,
+            viewedStatuses: ownMoment.viewedStatuses,
+          }
+        : null,
+    [ownMoment],
+  );
+  const momentSequence = useMemo(
+    () => (ownPreview ? [ownPreview, ...moments] : moments),
+    [moments, ownPreview],
+  );
+  const viewerAuthorIndex = momentSequence.findIndex(
+    (moment) => moment.id === viewerAuthor?.id,
+  );
+  const draft = drafts[activeDraftIndex] ?? null;
+  const caption = draft?.caption ?? "";
+  const updateActiveCaption = useCallback(
+    (value: string) => {
+      setDrafts((current) =>
+        current.map((item, index) =>
+          index === activeDraftIndex ? { ...item, caption: value } : item,
+        ),
+      );
+    },
+    [activeDraftIndex],
+  );
 
   const createMoment = useCallback(async () => {
     setPickerError(null);
+    if ((ownMoment?.momentCount ?? 0) >= 20) {
+      setPickerError("You can share up to 20 Moments in a 24-hour period.");
+      return;
+    }
     try {
       const permission =
         await ImagePicker.requestMediaLibraryPermissionsAsync();
@@ -170,25 +417,32 @@ export function MomentsFeature({
       }
       const result = await ImagePicker.launchImageLibraryAsync({
         mediaTypes: ["images", "videos"],
+        allowsMultipleSelection: true,
+        selectionLimit: 20 - (ownMoment?.momentCount ?? 0),
         quality: 0.8,
         videoMaxDuration: 30,
       });
-      if (result.canceled || !result.assets[0]) return;
+      if (result.canceled || result.assets.length === 0) return;
 
-      const asset = result.assets[0];
-      const mediaType =
-        asset.type === "video" ||
-        asset.type === "pairedVideo" ||
-        asset.mimeType?.startsWith("video/")
-          ? "video"
-          : "image";
-      setCaption("");
-      setPublishError(null);
-      setDraft({
-        uri: asset.uri,
-        mediaType,
-        mimeType: asset.mimeType,
+      const nextDrafts = result.assets.map((asset) => {
+        const mediaType =
+          asset.type === "video" ||
+          asset.type === "pairedVideo" ||
+          asset.mimeType?.startsWith("video/")
+            ? "video"
+            : "image";
+        return {
+          asset: {
+            uri: asset.uri,
+            mediaType,
+            mimeType: asset.mimeType,
+          } satisfies LocalMomentAsset,
+          caption: "",
+        };
       });
+      setDrafts(nextDrafts);
+      setActiveDraftIndex(0);
+      setPublishError(null);
     } catch (error) {
       setPickerError(
         error instanceof Error
@@ -196,59 +450,232 @@ export function MomentsFeature({
           : "Could not open your photos. Please try again.",
       );
     }
-  }, []);
+  }, [ownMoment?.momentCount]);
 
   const createTextMoment = useCallback(() => {
-    setCaption("");
+    setDrafts([{ asset: { mediaType: "text" }, caption: "" }]);
+    setActiveDraftIndex(0);
     setPublishError(null);
-    setDraft({ mediaType: "text" });
   }, []);
 
-  const openMoment = useCallback(async (author: MomentPreview) => {
+  const openMoment = useCallback(async (
+    author: MomentPreview,
+    startAtLast = false,
+  ) => {
+    const requestId = ++viewerRequestId.current;
+    const isCurrentRequest = () => viewerRequestId.current === requestId;
+    let hasFreshResponse = false;
+    const warmBoundaryMedia = (momentsToWarm: Moment[]) => {
+      const currentIndex = startAtLast ? momentsToWarm.length - 1 : 0;
+      const start = Math.max(0, currentIndex - 1);
+      const end = Math.min(momentsToWarm.length, currentIndex + 2);
+      void preloadMomentMediaCache(
+        userId,
+        momentsToWarm.slice(start, end),
+      ).catch((cacheError: unknown) => {
+        console.error("Could not preload adjacent Moment media.", cacheError);
+      });
+    };
+    setViewerStartsAtLast(startAtLast);
+    setIsViewerAuthorized(false);
     setViewerAuthor(author);
-    setViewerMoments([]);
+    viewerAuthorRef.current = author;
+    const memoryCachedMoments = getCachedMomentsForAuthorMemory(
+      userId,
+      author.id,
+    );
+    setViewerMoments(memoryCachedMoments ?? []);
     setViewerError(null);
-    setIsViewerLoading(true);
+    setIsViewerLoading(memoryCachedMoments === null);
     setIsViewerVisible(true);
+    if (memoryCachedMoments) warmBoundaryMedia(memoryCachedMoments);
+    void getCachedMomentsForAuthor(userId, author.id)
+      .then((cachedMoments) => {
+        if (
+          !cachedMoments ||
+          !isCurrentRequest() ||
+          hasFreshResponse
+        ) {
+          return;
+        }
+        setViewerMoments(cachedMoments);
+        setIsViewerLoading(false);
+        warmBoundaryMedia(cachedMoments);
+      })
+      .catch((cacheError: unknown) => {
+        console.error("Could not read cached Moments for this author.", cacheError);
+      });
     try {
       const loadedMoments = await getMomentsForAuthor(author.id);
+      if (!isCurrentRequest()) return;
+      hasFreshResponse = true;
+      setIsViewerAuthorized(true);
       setViewerMoments(loadedMoments);
+      setIsViewerLoading(false);
       if (loadedMoments[0]?.avatarUrl) {
         setViewerAuthor({ ...author, avatarUrl: loadedMoments[0].avatarUrl });
       }
-      setSeenAuthors((current) => new Set(current).add(author.id));
+      warmBoundaryMedia(loadedMoments);
+      if (author.id === userId) {
+        void preloadMomentViewersCache(userId, loadedMoments).catch(
+          (cacheError: unknown) => {
+            console.error("Could not preload your Moment viewers.", cacheError);
+          },
+        );
+      }
+      if (loadedMoments.length === 0) {
+        setViewerError("These Moments are no longer available.");
+      }
+      try {
+        await saveMomentsForAuthorCache(userId, author.id, loadedMoments);
+      } catch (cacheError) {
+        console.error("Could not cache opened Moments.", cacheError);
+        setViewerError(
+          cacheError instanceof Error
+            ? `Moments loaded, but could not be cached: ${cacheError.message}`
+            : "Moments loaded, but could not be cached.",
+        );
+      }
     } catch (error) {
+      if (!isCurrentRequest()) return;
+      console.error("Could not refresh opened Moments.", error);
       setViewerError(
         error instanceof Error
           ? error.message
           : "These Moments could not be opened.",
       );
     } finally {
-      setIsViewerLoading(false);
+      if (isCurrentRequest()) setIsViewerLoading(false);
     }
-  }, []);
+  }, [userId]);
+
+  const navigateToAdjacentAuthor = useCallback(
+    (direction: 1 | -1) => {
+      const currentIndex = momentSequence.findIndex(
+        (moment) => moment.id === viewerAuthorRef.current?.id,
+      );
+      if (currentIndex < 0) return false;
+      const nextAuthor = momentSequence[currentIndex + direction];
+      if (!nextAuthor) return false;
+      void openMoment(nextAuthor, direction < 0);
+      return true;
+    },
+    [momentSequence, openMoment],
+  );
+
+  useEffect(() => {
+    if (!visible || viewerAuthorIndex < 0) return;
+    const adjacentTargets = [
+      viewerAuthorIndex > 0
+        ? {
+            authorId: momentSequence[viewerAuthorIndex - 1].id,
+            startAtLast: true,
+          }
+        : null,
+      viewerAuthorIndex < momentSequence.length - 1
+        ? {
+            authorId: momentSequence[viewerAuthorIndex + 1].id,
+            startAtLast: false,
+          }
+        : null,
+    ].filter(
+      (
+        target,
+      ): target is { authorId: string; startAtLast: boolean } =>
+        target !== null,
+    );
+    if (adjacentTargets.length === 0) return;
+    const adjacentAuthors = adjacentTargets
+      .map((target) =>
+        authors.find((author) => author.authorId === target.authorId),
+      )
+      .filter((author): author is MomentAuthor => author !== undefined);
+    if (adjacentAuthors.length === 0) return;
+
+    let active = true;
+    const preloadAdjacentMoments = async () => {
+      await preloadMomentPreviewsCache(userId, adjacentAuthors);
+      const cachedAuthors = await Promise.all(
+        adjacentTargets.map(async (target) => ({
+          target,
+          moments: await getCachedMomentsForAuthor(userId, target.authorId),
+        })),
+      );
+      if (!active) return;
+      await Promise.all(
+        cachedAuthors.map(async ({ target, moments: cachedMoments }) => {
+          if (!cachedMoments?.length) return;
+          const edgeIndex = target.startAtLast
+            ? cachedMoments.length - 1
+            : 0;
+          const start = target.startAtLast
+            ? Math.max(0, edgeIndex - 1)
+            : edgeIndex;
+          const end = target.startAtLast
+            ? edgeIndex + 1
+            : Math.min(cachedMoments.length, edgeIndex + 2);
+          await preloadMomentMediaCache(
+            userId,
+            cachedMoments.slice(start, end),
+          );
+        }),
+      );
+    };
+    void preloadAdjacentMoments().catch((cacheError: unknown) => {
+      console.error("Could not preload adjacent authors' Moments.", cacheError);
+    });
+    return () => {
+      active = false;
+    };
+  }, [authors, momentSequence, userId, viewerAuthorIndex, visible]);
+
+  useEffect(() => {
+    if (!visible || !initialAuthor) return;
+    const requestKey = `${initialAuthor.id}:${initialAuthor.momentCount}`;
+    if (initialAuthorOpened.current === requestKey) return;
+    initialAuthorOpened.current = requestKey;
+    void openMoment(initialAuthor);
+  }, [initialAuthor, openMoment, visible]);
 
   const shareMoment = useCallback(async (audience: MomentAudience) => {
-    if (!draft || isPublishing) return;
+    if (drafts.length === 0 || isPublishing) return;
     setIsPublishing(true);
     setPublishError(null);
+    let publishedCount = 0;
     try {
-      await publishMoment(draft, caption, audience);
-      setDraft(null);
-      setCaption("");
+      for (const draft of drafts) {
+        try {
+          await publishMoment(draft.asset, draft.caption, audience);
+          publishedCount += 1;
+        } catch (error) {
+          setDrafts(drafts.slice(publishedCount));
+          setActiveDraftIndex(0);
+          setPublishError(
+            publishedCount > 0
+              ? `Shared ${publishedCount} of ${drafts.length} Moments. The remaining attachments were not shared: ${
+                  error instanceof Error ? error.message : "Please try again."
+                }`
+              : error instanceof Error
+                ? error.message
+                : "Your Moments could not be shared. Please try again.",
+          );
+          void loadFeed();
+          return;
+        }
+      }
+      setDrafts([]);
+      setActiveDraftIndex(0);
       void loadFeed();
-    } catch (error) {
-      setPublishError(
-        error instanceof Error
-          ? error.message
-          : "Your Moment could not be shared. Please try again.",
-      );
     } finally {
       setIsPublishing(false);
     }
-  }, [caption, draft, isPublishing, loadFeed]);
+  }, [drafts, isPublishing, loadFeed]);
 
   const closeViewer = useCallback(() => {
+    viewerRequestId.current += 1;
+    viewerAuthorRef.current = null;
+    setViewerStartsAtLast(false);
+    setIsViewerAuthorized(false);
     setIsViewerVisible(false);
     setViewerMoments([]);
     setViewerAuthor(null);
@@ -257,26 +684,63 @@ export function MomentsFeature({
 
   const closeComposer = useCallback(() => {
     if (isPublishing) return;
-    setDraft(null);
-    setCaption("");
+    setDrafts([]);
+    setActiveDraftIndex(0);
     setPublishError(null);
   }, [isPublishing]);
 
   const changeMomentAudience = useCallback(
     async (momentId: string, audience: MomentAudience) => {
       await updateMomentAudience(momentId, audience);
-      setViewerMoments((current) =>
-        current.map((moment) =>
-          moment.id === momentId ? { ...moment, audience } : moment,
-        ),
+      const updated = viewerMoments.map((moment) =>
+        moment.id === momentId ? { ...moment, audience } : moment,
       );
+      setViewerMoments(updated);
+      if (viewerAuthor) {
+        void saveMomentsForAuthorCache(userId, viewerAuthor.id, updated)
+          .catch((cacheError: unknown) => {
+            console.error("Could not update the saved Moments cache.", cacheError);
+            setViewerError(
+              cacheError instanceof Error
+                ? `Audience updated, but could not be cached: ${cacheError.message}`
+                : "Audience updated, but could not be cached.",
+            );
+          });
+      }
     },
-    [],
+    [userId, viewerAuthor, viewerMoments],
   );
 
   const recordView = useCallback(async (momentId: string) => {
     await recordMomentView(momentId);
-  }, []);
+    if (!viewerAuthor || viewerAuthor.id === userId) return;
+    const viewedIndex = viewerMoments.findIndex(
+      (moment) => moment.id === momentId,
+    );
+    if (viewedIndex < 0) return;
+    const nextAuthors = authors.map((author) =>
+      author.authorId === viewerAuthor.id
+        ? {
+            ...author,
+            viewedStatuses: author.viewedStatuses.map((viewed, index) =>
+              index === viewedIndex ? true : viewed,
+            ),
+          }
+        : author,
+    );
+    authorsRef.current = nextAuthors;
+    setAuthors(nextAuthors);
+    void saveMomentsFeedCache(userId, nextAuthors).catch(
+      (cacheError: unknown) => {
+        console.error("Could not update the saved Moments feed.", cacheError);
+        setFeedError(
+          cacheError instanceof Error
+            ? `View recorded, but could not update saved Moments: ${cacheError.message}`
+            : "View recorded, but could not update saved Moments.",
+        );
+      },
+    );
+  }, [authors, userId, viewerAuthor, viewerMoments]);
 
   const removeMoment = useCallback(
     async (momentId: string) => {
@@ -285,9 +749,23 @@ export function MomentsFeature({
       setViewerMoments((current) =>
         current.filter((moment) => moment.id !== momentId),
       );
+      if (viewerAuthor) {
+        const remainingMoments = viewerMoments.filter(
+          (moment) => moment.id !== momentId,
+        );
+        void saveMomentsForAuthorCache(userId, viewerAuthor.id, remainingMoments)
+          .catch((cacheError: unknown) => {
+            console.error("Could not update the saved Moments cache.", cacheError);
+            setViewerError(
+              cacheError instanceof Error
+                ? `Moment deleted, but could not update saved Moments: ${cacheError.message}`
+                : "Moment deleted, but could not update saved Moments.",
+            );
+          });
+      }
       void loadFeed();
     },
-    [closeViewer, loadFeed, viewerMoments.length],
+    [closeViewer, loadFeed, userId, viewerAuthor, viewerMoments],
   );
 
   const reportMomentAuthor = useCallback(
@@ -308,7 +786,7 @@ export function MomentsFeature({
       closeViewer();
       return;
     }
-    if (draft) {
+    if (drafts.length > 0) {
       closeComposer();
       return;
     }
@@ -316,7 +794,7 @@ export function MomentsFeature({
   }, [
     closeComposer,
     closeViewer,
-    draft,
+    drafts.length,
     isAddMenuVisible,
     isViewerVisible,
     onClose,
@@ -357,7 +835,7 @@ export function MomentsFeature({
             ownMoment={ownPreview}
             showHeading={false}
             isLoading={isLoading && authors.length === 0}
-            error={pickerError ?? feedError}
+            error={pickerError ?? feedError ?? realtimeError}
             onCreateMoment={() => void createMoment()}
             onOpenMoment={(author) => void openMoment(author)}
             onRetry={() => {
@@ -370,7 +848,7 @@ export function MomentsFeature({
           />
         </View>
 
-        {!draft && !isViewerVisible ? (
+        {drafts.length === 0 && !isViewerVisible ? (
           <View pointerEvents="box-none" style={styles.addActionsLayer}>
             {isAddMenuVisible ? (
               <Pressable
@@ -439,10 +917,13 @@ export function MomentsFeature({
             <MomentComposer
               draft={draft}
               caption={caption}
+              activeDraftIndex={activeDraftIndex}
+              draftCount={drafts.length}
               colors={colors}
               error={publishError}
               isPublishing={isPublishing}
-              onCaptionChange={setCaption}
+              onCaptionChange={updateActiveCaption}
+              onSelectDraft={setActiveDraftIndex}
               onClose={closeComposer}
               onShare={(audience) => void shareMoment(audience)}
             />
@@ -455,6 +936,7 @@ export function MomentsFeature({
             style={styles.fullscreenOverlay}
           >
             <MomentViewer
+              userId={userId}
               author={viewerAuthor}
               moments={viewerMoments}
               isLoading={isViewerLoading}
@@ -465,6 +947,14 @@ export function MomentsFeature({
                   ownPreview &&
                   viewerAuthor.id === ownPreview.id,
               )}
+              isAuthorized={isViewerAuthorized}
+              startAtLast={viewerStartsAtLast}
+              hasPreviousAuthor={viewerAuthorIndex > 0}
+              hasNextAuthor={
+                viewerAuthorIndex >= 0 &&
+                viewerAuthorIndex < momentSequence.length - 1
+              }
+              onNavigateAuthor={navigateToAdjacentAuthor}
               onClose={closeViewer}
               canReplyToAuthor={canReplyToAuthor}
               onDeleteMoment={removeMoment}
@@ -473,7 +963,9 @@ export function MomentsFeature({
               onReplyPrivately={onReplyPrivately}
               onUpdateAudience={changeMomentAudience}
               onRetry={() => {
-                if (viewerAuthor) void openMoment(viewerAuthor);
+                if (viewerAuthor) {
+                  void openMoment(viewerAuthor, viewerStartsAtLast);
+                }
               }}
             />
           </KeyboardAvoidingView>
@@ -486,19 +978,25 @@ export function MomentsFeature({
 function MomentComposer({
   draft,
   caption,
+  activeDraftIndex,
+  draftCount,
   colors,
   error,
   isPublishing,
   onCaptionChange,
+  onSelectDraft,
   onClose,
   onShare,
 }: {
-  draft: LocalMomentAsset;
+  draft: MomentDraft;
   caption: string;
+  activeDraftIndex: number;
+  draftCount: number;
   colors: SystemColors;
   error: string | null;
   isPublishing: boolean;
   onCaptionChange: (value: string) => void;
+  onSelectDraft: (index: number) => void;
   onClose: () => void;
   onShare: (audience: MomentAudience) => void;
 }) {
@@ -523,26 +1021,55 @@ function MomentComposer({
         >
           <X color={colors.text} size={22} />
         </Pressable>
-        <Text style={styles.composerTitle}>Your Moment</Text>
-        <View style={styles.headerSpacer} />
+        <View style={styles.draftNavigation}>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Previous attachment"
+            accessibilityState={{
+              disabled: activeDraftIndex === 0 || isPublishing,
+            }}
+            disabled={activeDraftIndex === 0 || isPublishing}
+            onPress={() => onSelectDraft(activeDraftIndex - 1)}
+            style={styles.draftNavigationButton}
+          >
+            <ChevronLeft color="#FFFFFF" size={18} />
+          </Pressable>
+          <Text style={styles.composerTitle}>
+            {draftCount > 1
+              ? `Moment ${activeDraftIndex + 1} of ${draftCount}`
+              : "Your Moment"}
+          </Text>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Next attachment"
+            accessibilityState={{
+              disabled: activeDraftIndex >= draftCount - 1 || isPublishing,
+            }}
+            disabled={activeDraftIndex >= draftCount - 1 || isPublishing}
+            onPress={() => onSelectDraft(activeDraftIndex + 1)}
+            style={styles.draftNavigationButton}
+          >
+            <ChevronRight color="#FFFFFF" size={18} />
+          </Pressable>
+        </View>
       </View>
 
       <View style={styles.composerMedia}>
-        {draft.mediaType === "text" ? (
+        {draft.asset.mediaType === "text" ? (
           <View style={styles.textMomentPreview}>
             <Text style={styles.textMomentPreviewText}>
               {caption.trim() || "Your words will appear here"}
             </Text>
           </View>
-        ) : draft.mediaType === "image" ? (
+        ) : draft.asset.mediaType === "image" ? (
           <Image
             accessibilityLabel="Moment preview"
-            source={{ uri: draft.uri }}
+            source={{ uri: draft.asset.uri }}
             resizeMode="contain"
             style={styles.media}
           />
         ) : (
-          <MomentVideo uri={draft.uri} shouldPlay={false} />
+          <MomentVideo uri={draft.asset.uri} shouldPlay={false} />
         )}
       </View>
 
@@ -554,7 +1081,7 @@ function MomentComposer({
           multiline
           onChangeText={onCaptionChange}
           placeholder={
-            draft.mediaType === "text"
+            draft.asset.mediaType === "text"
               ? "Write a text Moment..."
               : "Add a little context..."
           }
@@ -590,7 +1117,9 @@ function MomentComposer({
         ) : null}
         <Pressable
           accessibilityRole="button"
-          accessibilityLabel="Share Moment"
+          accessibilityLabel={
+            draftCount > 1 ? `Share ${draftCount} Moments` : "Share Moment"
+          }
           accessibilityState={{ disabled: isPublishing }}
           disabled={isPublishing}
           onPress={() => onShare(audience)}
@@ -604,7 +1133,11 @@ function MomentComposer({
           ) : (
             <>
               <Send color={colors.textInverse} size={16} />
-              <Text style={styles.shareButtonText}>Share Moment</Text>
+              <Text style={styles.shareButtonText}>
+                {draftCount > 1
+                  ? `Share ${draftCount} Moments`
+                  : "Share Moment"}
+              </Text>
             </>
           )}
         </Pressable>
@@ -627,12 +1160,18 @@ function MomentComposer({
 }
 
 function MomentViewer({
+  userId,
   author,
   moments,
   isLoading,
   error,
   colors,
   isOwner,
+  isAuthorized,
+  startAtLast,
+  hasPreviousAuthor,
+  hasNextAuthor,
+  onNavigateAuthor,
   canReplyToAuthor,
   onClose,
   onDeleteMoment,
@@ -642,12 +1181,18 @@ function MomentViewer({
   onUpdateAudience,
   onRetry,
 }: {
+  userId: string;
   author: MomentPreview | null;
   moments: Moment[];
   isLoading: boolean;
   error: string | null;
   colors: SystemColors;
   isOwner: boolean;
+  isAuthorized: boolean;
+  startAtLast: boolean;
+  hasPreviousAuthor: boolean;
+  hasNextAuthor: boolean;
+  onNavigateAuthor: (direction: 1 | -1) => boolean;
   canReplyToAuthor: (authorId: string) => boolean;
   onClose: () => void;
   onDeleteMoment: (momentId: string) => Promise<void>;
@@ -656,7 +1201,11 @@ function MomentViewer({
     authorId: string,
     reason: SafetyReportReason,
   ) => Promise<void>;
-  onReplyPrivately: (authorId: string, message: string) => void;
+  onReplyPrivately: (
+    authorId: string,
+    message: string,
+    momentReply: ChatMomentReply,
+  ) => void;
   onUpdateAudience: (
     momentId: string,
     audience: MomentAudience,
@@ -687,16 +1236,74 @@ function MomentViewer({
   const [viewers, setViewers] = useState<MomentViewerRecord[]>([]);
   const [isViewersLoading, setIsViewersLoading] = useState(false);
   const [viewersError, setViewersError] = useState<string | null>(null);
+  const resumeAfterViewersRef = useRef(false);
+  const viewersRequestId = useRef(0);
+  const [readyMomentId, setReadyMomentId] = useState<string | null>(null);
+  const [loadErrorMomentId, setLoadErrorMomentId] = useState<string | null>(
+    null,
+  );
   const progressRef = useRef(0);
   const didAdvanceRef = useRef(false);
   const recordedViewsRef = useRef(new Set<string>());
   const currentMoment = moments[currentIndex] ?? null;
+  const isCurrentMomentReady =
+    currentMoment?.mediaType === "text" ||
+    (currentMoment !== null && readyMomentId === currentMoment.id);
+  const currentMomentLoadFailed =
+    currentMoment !== null && loadErrorMomentId === currentMoment.id;
   const momentIds = moments.map((moment) => moment.id).join("|");
+  const currentMomentId = useRef<string | null>(null);
+  const currentIndexRef = useRef(currentIndex);
+  currentIndexRef.current = currentIndex;
+  const viewedAuthorId = useRef(author?.id ?? null);
+  const markCurrentMomentReady = useCallback(() => {
+    if (!currentMoment) return;
+    setReadyMomentId(currentMoment.id);
+    setLoadErrorMomentId(null);
+  }, [currentMoment?.id]);
+  const markCurrentMomentLoadFailed = useCallback(() => {
+    if (currentMoment) setLoadErrorMomentId(currentMoment.id);
+  }, [currentMoment?.id]);
+
+  useLayoutEffect(() => {
+    if (viewedAuthorId.current === (author?.id ?? null)) return;
+    viewedAuthorId.current = author?.id ?? null;
+    currentMomentId.current = null;
+    const nextIndex =
+      startAtLast && moments.length > 0 ? moments.length - 1 : 0;
+    currentMomentId.current = moments[nextIndex]?.id ?? null;
+    currentIndexRef.current = nextIndex;
+    setCurrentIndex(nextIndex);
+    scrollRef.current?.scrollTo({ x: nextIndex * width, animated: false });
+  }, [author?.id, momentIds, startAtLast, width]);
+
+  useLayoutEffect(() => {
+    const previousMomentIndex = currentMomentId.current
+      ? moments.findIndex((moment) => moment.id === currentMomentId.current)
+      : -1;
+    const nextIndex =
+      previousMomentIndex >= 0
+        ? previousMomentIndex
+        : startAtLast && moments.length > 0
+          ? moments.length - 1
+          : Math.max(0, Math.min(currentIndexRef.current, moments.length - 1));
+    currentMomentId.current = moments[nextIndex]?.id ?? null;
+    if (nextIndex !== currentIndexRef.current) setCurrentIndex(nextIndex);
+    scrollRef.current?.scrollTo({ x: nextIndex * width, animated: false });
+  }, [momentIds, startAtLast, width]);
 
   useEffect(() => {
-    setCurrentIndex(0);
-    scrollRef.current?.scrollTo({ x: 0, animated: false });
-  }, [momentIds]);
+    const adjacentMoments = [
+      moments[currentIndex - 1],
+      moments[currentIndex + 1],
+    ].filter((moment): moment is Moment => Boolean(moment));
+    if (adjacentMoments.length === 0) return;
+    void preloadMomentMediaCache(userId, adjacentMoments).catch(
+      (cacheError: unknown) => {
+        console.error("Could not preload adjacent Moment media.", cacheError);
+      },
+    );
+  }, [currentIndex, momentIds, moments, userId]);
 
   useEffect(() => {
     setIsAudienceSelectorVisible(false);
@@ -708,6 +1315,7 @@ function MomentViewer({
     setReactions([]);
     setReplyDraft("");
     setInteractionError(null);
+    viewersRequestId.current += 1;
     setIsViewersVisible(false);
     setViewers([]);
     setViewersError(null);
@@ -717,7 +1325,7 @@ function MomentViewer({
   }, [currentMoment?.id]);
 
   useEffect(() => {
-    if (!currentMoment || isLoading || isOwner) return;
+    if (!currentMoment || isLoading || isOwner || !isAuthorized) return;
     let isCurrent = true;
     const momentId = currentMoment.id;
     if (!recordedViewsRef.current.has(momentId)) {
@@ -749,7 +1357,7 @@ function MomentViewer({
     return () => {
       isCurrent = false;
     };
-  }, [currentMoment?.id, isLoading, isOwner, onRecordView]);
+  }, [currentMoment?.id, isAuthorized, isLoading, isOwner, onRecordView]);
 
   useEffect(() => {
     if (!currentMoment) return;
@@ -763,18 +1371,29 @@ function MomentViewer({
   }, [currentMoment, onClose]);
 
   const navigate = useCallback((nextIndex: number) => {
-    if (nextIndex < 0 || nextIndex >= moments.length) return;
+    if (nextIndex < 0) {
+      onNavigateAuthor(-1);
+      return;
+    }
+    if (nextIndex >= moments.length) {
+      if (!onNavigateAuthor(1)) onClose();
+      return;
+    }
+    setReadyMomentId(null);
+    setLoadErrorMomentId(null);
+    currentMomentId.current = moments[nextIndex]?.id ?? null;
+    currentIndexRef.current = nextIndex;
     setCurrentIndex(nextIndex);
     scrollRef.current?.scrollTo({ x: nextIndex * width, animated: true });
-  }, [moments.length, width]);
+  }, [moments, onClose, onNavigateAuthor, width]);
 
   const advance = useCallback(() => {
     if (currentIndex < moments.length - 1) {
       navigate(currentIndex + 1);
-    } else {
+    } else if (!onNavigateAuthor(1)) {
       onClose();
     }
-  }, [currentIndex, moments.length, navigate, onClose]);
+  }, [currentIndex, moments.length, navigate, onClose, onNavigateAuthor]);
 
   const updateProgress = useCallback((value: number) => {
     const next = Math.max(0, Math.min(1, value));
@@ -785,6 +1404,7 @@ function MomentViewer({
   useEffect(() => {
     if (
       !currentMoment ||
+      !isCurrentMomentReady ||
       currentMoment.mediaType === "video" ||
       isPaused ||
       isActionMenuVisible ||
@@ -810,6 +1430,7 @@ function MomentViewer({
   }, [
     advance,
     currentMoment,
+    isCurrentMomentReady,
     isActionMenuVisible,
     isAudienceSelectorVisible,
     isDeleteConfirmationVisible,
@@ -820,13 +1441,22 @@ function MomentViewer({
   const panResponder = useMemo(
     () =>
       PanResponder.create({
+        onMoveShouldSetPanResponderCapture: (_event, gesture) =>
+          Math.abs(gesture.dx) > 24 &&
+          Math.abs(gesture.dx) > Math.abs(gesture.dy) * 1.2,
         onMoveShouldSetPanResponder: (_event, gesture) =>
           gesture.dy > 24 && gesture.dy > Math.abs(gesture.dx) * 1.2,
         onPanResponderRelease: (_event, gesture) => {
           if (gesture.dy > 100) onClose();
+          else if (
+            Math.abs(gesture.dx) > 80 &&
+            Math.abs(gesture.dx) > Math.abs(gesture.dy) * 1.2
+          ) {
+            navigate(currentIndex + (gesture.dx < 0 ? 1 : -1));
+          }
         },
       }),
-    [onClose],
+    [currentIndex, navigate, onClose],
   );
 
   const confirmDelete = async () => {
@@ -846,7 +1476,7 @@ function MomentViewer({
   };
 
   const handleReaction = async (reaction: MomentReactionValue) => {
-    if (!currentMoment || isOwner || isReactionUpdating) return;
+    if (!currentMoment || isOwner || !isAuthorized || isReactionUpdating) return;
     setIsReactionUpdating(true);
     setInteractionError(null);
     try {
@@ -864,29 +1494,92 @@ function MomentViewer({
 
   const openViewers = async () => {
     if (!currentMoment || !isOwner) return;
+    const requestId = ++viewersRequestId.current;
+    const cachedViewers = getCachedMomentViewersMemory(
+      userId,
+      currentMoment.id,
+      currentMoment.expiresAt,
+    );
+    let hasFreshResponse = false;
+    resumeAfterViewersRef.current = !isPaused;
+    setIsPaused(true);
     setIsViewersVisible(true);
-    setIsViewersLoading(true);
+    setViewers(cachedViewers ?? []);
+    setIsViewersLoading(cachedViewers === null);
     setViewersError(null);
+    void getCachedMomentViewers(
+      userId,
+      currentMoment.id,
+      currentMoment.expiresAt,
+    )
+      .then((savedViewers) => {
+        if (
+          viewersRequestId.current !== requestId ||
+          hasFreshResponse ||
+          savedViewers === null
+        ) {
+          return;
+        }
+        setViewers(savedViewers);
+        setIsViewersLoading(false);
+      })
+      .catch((cacheError: unknown) => {
+        console.error("Could not read cached Moment viewers.", cacheError);
+      });
     try {
-      setViewers(await getMomentViewers(currentMoment.id));
-    } catch (cause) {
+      const freshViewers = await getMomentViewers(currentMoment.id);
+      if (viewersRequestId.current !== requestId) return;
+      hasFreshResponse = true;
+      setViewers(freshViewers);
+      setViewersError(null);
+      try {
+        await saveMomentViewersCache(
+          userId,
+          currentMoment.id,
+          currentMoment.expiresAt,
+          freshViewers,
+        );
+      } catch (cacheError) {
+        console.error("Could not cache Moment viewers.", cacheError);
+      }
+    } catch (error) {
+      if (viewersRequestId.current !== requestId) return;
       setViewersError(
-        cause instanceof Error
-          ? cause.message
+        error instanceof Error
+          ? error.message
           : "Moment viewers could not be loaded.",
       );
     } finally {
-      setIsViewersLoading(false);
+      if (viewersRequestId.current === requestId) {
+        setIsViewersLoading(false);
+      }
     }
+  };
+
+  const closeViewers = () => {
+    viewersRequestId.current += 1;
+    setIsViewersVisible(false);
+    if (resumeAfterViewersRef.current) setIsPaused(false);
+    resumeAfterViewersRef.current = false;
   };
 
   const submitPrivateReply = () => {
     if (!currentMoment || !replyDraft.trim()) return;
+    if (!isAuthorized) {
+      setInteractionError("This Moment is still being verified.");
+      return;
+    }
     if (!canReplyToAuthor(currentMoment.authorId)) {
       setInteractionError("Private replies are available only in active chats.");
       return;
     }
-    onReplyPrivately(currentMoment.authorId, replyDraft.trim());
+    onReplyPrivately(currentMoment.authorId, replyDraft.trim(), {
+      momentId: currentMoment.id,
+      authorId: currentMoment.authorId,
+      mediaType: currentMoment.mediaType,
+      caption: currentMoment.caption,
+      expiresAt: currentMoment.expiresAt,
+    });
   };
 
   return (
@@ -898,9 +1591,16 @@ function MomentViewer({
         scrollEnabled={moments.length > 1}
         showsHorizontalScrollIndicator={false}
         onMomentumScrollEnd={(event) => {
-          setCurrentIndex(
-            Math.round(event.nativeEvent.contentOffset.x / width),
+          const nextIndex = Math.round(
+            event.nativeEvent.contentOffset.x / width,
           );
+          if (nextIndex !== currentIndex) {
+            setReadyMomentId(null);
+            setLoadErrorMomentId(null);
+          }
+          currentMomentId.current = moments[nextIndex]?.id ?? null;
+          currentIndexRef.current = nextIndex;
+          setCurrentIndex(nextIndex);
         }}
         style={styles.viewerPager}
       >
@@ -914,22 +1614,31 @@ function MomentViewer({
                   </Text>
                 </View>
               ) : moment.mediaType === "image" && moment.mediaUrl ? (
-                <Image
+                <MomentImage
                   accessibilityLabel={`${moment.displayName}'s Moment`}
-                  source={{
-                    uri: moment.mediaUrl,
-                    headers: moment.mediaHeaders ?? undefined,
-                  }}
-                  resizeMode="contain"
+                  uri={moment.mediaUrl}
+                  headers={moment.mediaHeaders ?? undefined}
+                  userId={userId}
+                  moment={moment}
                   style={styles.media}
+                  onLoad={markCurrentMomentReady}
+                  onError={markCurrentMomentLoadFailed}
                 />
               ) : moment.mediaUrl ? (
                 <MomentVideo
                   uri={moment.mediaUrl}
                   headers={moment.mediaHeaders ?? undefined}
-                  shouldPlay={!isPaused && !isActionMenuVisible}
+                  userId={userId}
+                  moment={moment}
+                  shouldPlay={
+                    isCurrentMomentReady &&
+                    !isPaused &&
+                    !isActionMenuVisible
+                  }
                   onProgress={updateProgress}
                   onEnd={advance}
+                  onReady={markCurrentMomentReady}
+                  onError={markCurrentMomentLoadFailed}
                 />
               ) : null
             ) : null}
@@ -942,18 +1651,20 @@ function MomentViewer({
           <Pressable
             accessibilityRole="button"
             accessibilityLabel="Previous Moment"
+            accessibilityState={{
+              disabled: currentIndex === 0 && !hasPreviousAuthor,
+            }}
+            disabled={currentIndex === 0 && !hasPreviousAuthor}
             onPress={() => navigate(currentIndex - 1)}
             style={styles.viewerTapZone}
           />
           <Pressable
             accessibilityRole="button"
-            accessibilityLabel={isPaused ? "Resume Moment" : "Pause Moment"}
-            onPress={() => setIsPaused((paused) => !paused)}
-            style={[styles.viewerTapZone, styles.viewerTapZoneCenter]}
-          />
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="Next Moment"
+            accessibilityLabel={
+              currentIndex === moments.length - 1 && !hasNextAuthor
+                ? "Close Moments"
+                : "Next Moment"
+            }
             onPress={advance}
             style={styles.viewerTapZone}
           />
@@ -1023,7 +1734,7 @@ function MomentViewer({
                 <Eye color="#FFFFFF" size={19} />
               </Pressable>
             ) : null}
-            {currentMoment ? (
+            {currentMoment && (isOwner || isAuthorized) ? (
               <Pressable
                 accessibilityRole="button"
                 accessibilityLabel={isPaused ? "Resume Moment" : "Pause Moment"}
@@ -1074,7 +1785,7 @@ function MomentViewer({
         </View>
       ) : null}
 
-      {currentMoment && !isOwner ? (
+      {currentMoment && !isOwner && isAuthorized ? (
         <View
           style={[
             styles.viewerInteractionBar,
@@ -1115,7 +1826,7 @@ function MomentViewer({
               );
             })}
           </View>
-          {canReplyToAuthor(currentMoment.authorId) ? (
+          {isAuthorized && canReplyToAuthor(currentMoment.authorId) ? (
             <View style={styles.privateReplyRow}>
               <TextInput
                 accessibilityLabel="Write a private reply"
@@ -1156,24 +1867,47 @@ function MomentViewer({
         </View>
       ) : null}
 
-      {isLoading || error ? (
+      {isLoading ||
+      (error && moments.length === 0) ||
+      (currentMoment && !isCurrentMomentReady && !currentMomentLoadFailed) ? (
         <View style={styles.viewerMessage}>
-          {isLoading ? (
-            <ActivityIndicator color="#FFFFFF" />
+          {isLoading ||
+          (currentMoment &&
+            !isCurrentMomentReady &&
+            !currentMomentLoadFailed) ? (
+            <VeyraLoader
+              size="small"
+              imageWidth={56}
+              imageHeight={56}
+              imageMarginBottom={0}
+              loaderShown={false}
+              label="Loading Moment"
+            />
           ) : (
             <>
               <Text accessibilityRole="alert" style={styles.viewerError}>
-                {error}
+                {currentMomentLoadFailed
+                  ? "This Moment could not be loaded."
+                  : error}
               </Text>
               <Pressable
                 accessibilityRole="button"
-                onPress={onRetry}
+                onPress={currentMomentLoadFailed ? onClose : onRetry}
                 style={styles.retryButton}
               >
-                <Text style={styles.retryText}>Try again</Text>
+                <Text style={styles.retryText}>
+                  {currentMomentLoadFailed ? "Close" : "Try again"}
+                </Text>
               </Pressable>
             </>
           )}
+        </View>
+      ) : null}
+      {error && moments.length > 0 ? (
+        <View pointerEvents="none" style={styles.viewerRefreshNotice}>
+          <Text accessibilityRole="alert" style={styles.viewerError}>
+            {error}
+          </Text>
         </View>
       ) : null}
 
@@ -1302,7 +2036,7 @@ function MomentViewer({
           <Pressable
             accessibilityRole="button"
             accessibilityLabel="Close viewer list"
-            onPress={() => setIsViewersVisible(false)}
+            onPress={closeViewers}
             style={StyleSheet.absoluteFill}
           />
           <View
@@ -1313,9 +2047,14 @@ function MomentViewer({
           >
             <View style={styles.actionMenuHandle} />
             <Text style={styles.actionMenuTitle}>Moment viewers</Text>
-            {isViewersLoading ? (
+            {viewersError && viewers.length > 0 ? (
+              <Text accessibilityRole="alert" style={styles.errorText}>
+                Could not refresh viewers: {viewersError}
+              </Text>
+            ) : null}
+            {viewers.length === 0 && isViewersLoading ? (
               <ActivityIndicator color="#FFFFFF" />
-            ) : viewersError ? (
+            ) : viewers.length === 0 && viewersError ? (
               <Text accessibilityRole="alert" style={styles.errorText}>
                 {viewersError}
               </Text>
@@ -1358,7 +2097,7 @@ function MomentViewer({
             )}
             <Pressable
               accessibilityRole="button"
-              onPress={() => setIsViewersVisible(false)}
+              onPress={closeViewers}
               style={styles.actionMenuCancel}
             >
               <Text style={styles.actionMenuCancelText}>Close</Text>
@@ -1407,27 +2146,48 @@ function MomentViewer({
 function MomentVideo({
   uri,
   headers,
+  userId,
+  moment,
   shouldPlay = true,
   onProgress,
   onEnd,
+  onReady,
+  onError,
 }: {
   uri: string;
   headers?: Record<string, string>;
+  userId?: string;
+  moment?: Pick<Moment, "id" | "mediaType" | "expiresAt">;
   shouldPlay?: boolean;
   onProgress?: (progress: number) => void;
   onEnd?: () => void;
+  onReady?: () => void;
+  onError?: () => void;
 }) {
-  const source = useMemo(() => ({ uri, headers }), [headers, uri]);
+  const { uri: mediaUri, error } = useAuthorizedMediaUri(
+    uri,
+    headers,
+    userId,
+    moment,
+  );
+  const source = useMemo(
+    () => mediaUri ? { uri: mediaUri } : null,
+    [mediaUri],
+  );
   const player = useVideoPlayer(source, (videoPlayer) => {
     videoPlayer.loop = false;
   });
   const onProgressRef = useRef(onProgress);
   const onEndRef = useRef(onEnd);
+  const onReadyRef = useRef(onReady);
+  const onErrorRef = useRef(onError);
 
   useEffect(() => {
     onProgressRef.current = onProgress;
     onEndRef.current = onEnd;
-  }, [onEnd, onProgress]);
+    onReadyRef.current = onReady;
+    onErrorRef.current = onError;
+  }, [onEnd, onError, onProgress, onReady]);
 
   useEffect(() => {
     if (shouldPlay) {
@@ -1453,14 +2213,149 @@ function MomentVideo({
     };
   }, [player]);
 
+  useEffect(() => {
+    if (error) {
+      onErrorRef.current?.();
+      return;
+    }
+    if (!mediaUri) return;
+    const handleStatus = (status: string) => {
+      if (status === "readyToPlay") onReadyRef.current?.();
+      if (status === "error") onErrorRef.current?.();
+    };
+    handleStatus(player.status);
+    const statusSubscription = player.addListener(
+      "statusChange",
+      ({ status }) => handleStatus(status),
+    );
+    return () => statusSubscription.remove();
+  }, [error, mediaUri, player]);
+
   return (
-    <VideoView
-      player={player}
-      nativeControls={false}
-      contentFit="contain"
-      style={videoStyles.video}
+    <View style={videoStyles.video}>
+      {mediaUri ? (
+        <VideoView
+          player={player}
+          nativeControls={false}
+          contentFit="contain"
+          style={StyleSheet.absoluteFill}
+        />
+      ) : error ? (
+        <Text style={videoStyles.error}>This Moment video could not load.</Text>
+      ) : (
+        <VeyraLoader
+          size="small"
+          imageWidth={48}
+          imageHeight={48}
+          imageMarginBottom={0}
+          loaderShown={false}
+          label="Loading Moment"
+        />
+      )}
+    </View>
+  );
+}
+
+function MomentImage({
+  uri,
+  headers,
+  userId,
+  moment,
+  style,
+  accessibilityLabel,
+  onLoad,
+  onError,
+}: {
+  uri: string;
+  headers?: Record<string, string>;
+  userId: string;
+  moment: Pick<Moment, "id" | "mediaType" | "expiresAt">;
+  style: ReturnType<typeof createStyles>["media"];
+  accessibilityLabel: string;
+  onLoad?: () => void;
+  onError?: () => void;
+}) {
+  const { uri: mediaUri, error } = useAuthorizedMediaUri(
+    uri,
+    headers,
+    userId,
+    moment,
+  );
+  useEffect(() => {
+    if (error) onError?.();
+  }, [error, onError]);
+  if (!mediaUri) {
+    return (
+      <View style={[style, videoStyles.mediaPlaceholder]}>
+        {error ? (
+          <Text style={videoStyles.error}>This Moment image could not load.</Text>
+        ) : (
+          <VeyraLoader
+            size="small"
+            imageWidth={48}
+            imageHeight={48}
+            imageMarginBottom={0}
+            loaderShown={false}
+            label="Loading Moment"
+          />
+        )}
+      </View>
+    );
+  }
+  return (
+    <Image
+      accessibilityLabel={accessibilityLabel}
+      source={{
+        uri: mediaUri,
+        headers: Platform.OS === "web" ? undefined : headers,
+      }}
+      resizeMode="contain"
+      style={style}
+      onLoad={onLoad}
+      onError={onError}
     />
   );
+}
+
+function useAuthorizedMediaUri(
+  uri: string,
+  headers?: Record<string, string>,
+  userId?: string,
+  moment?: Pick<Moment, "id" | "mediaType" | "expiresAt">,
+): { uri: string | null; error: boolean } {
+  const [mediaUri, setMediaUri] = useState<string | null>(
+    () =>
+      headers && userId && moment
+        ? getCachedMomentMediaMemoryUri(userId, moment.id)
+        : uri,
+  );
+  const [error, setError] = useState(false);
+
+  useEffect(() => {
+    if (!headers || !userId || !moment) {
+      setMediaUri(uri);
+      setError(false);
+      return;
+    }
+
+    let cancelled = false;
+    setMediaUri(getCachedMomentMediaMemoryUri(userId, moment.id));
+    setError(false);
+
+    void getCachedMomentMediaUri(userId, moment, uri, headers)
+      .then((cachedUri) => {
+        if (!cancelled) setMediaUri(cachedUri);
+      })
+      .catch(() => {
+        if (!cancelled) setError(true);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [headers, moment, uri, userId]);
+
+  return { uri: mediaUri, error };
 }
 
 function formatElapsed(value: string): string {
@@ -1490,11 +2385,88 @@ function getAudienceLabel(audience: MomentAudience): string {
   }
 }
 
+function haveSameMomentAuthors(
+  current: MomentAuthor[],
+  next: MomentAuthor[],
+): boolean {
+  return (
+    current.length === next.length &&
+    current.every((author, index) => {
+      const candidate = next[index];
+      return (
+        candidate !== undefined &&
+        author.authorId === candidate.authorId &&
+        author.displayName === candidate.displayName &&
+        author.isOwn === candidate.isOwn &&
+        author.momentCount === candidate.momentCount &&
+        author.latestMomentAt === candidate.latestMomentAt &&
+        author.viewedStatuses.length === candidate.viewedStatuses.length &&
+        author.viewedStatuses.every(
+          (status, statusIndex) =>
+            status === candidate.viewedStatuses[statusIndex],
+        )
+      );
+    })
+  );
+}
+
+function reconcileMoments(current: Moment[], next: Moment[]): Moment[] {
+  const currentById = new Map(current.map((moment) => [moment.id, moment]));
+  const unchanged =
+    current.length === next.length &&
+    current.every(
+      (moment, index) =>
+        next[index] !== undefined &&
+        haveSameMomentContent(moment, next[index]),
+    );
+  if (unchanged) return current;
+
+  return next.map((moment) => {
+    const previous = currentById.get(moment.id);
+    return previous && haveSameMomentContent(previous, moment)
+      ? previous
+      : moment;
+  });
+}
+
+function haveSameMomentContent(left: Moment, right: Moment): boolean {
+  const audiencesMatch =
+    left.audience?.mode === right.audience?.mode &&
+    (left.audience?.members.length ?? 0) ===
+      (right.audience?.members.length ?? 0) &&
+    (left.audience?.members ?? []).every(
+      (member, index) =>
+        member.userId === right.audience?.members[index]?.userId &&
+        member.displayName === right.audience?.members[index]?.displayName,
+    );
+  return (
+    left.id === right.id &&
+    left.authorId === right.authorId &&
+    left.displayName === right.displayName &&
+    left.mediaType === right.mediaType &&
+    left.caption === right.caption &&
+    left.createdAt === right.createdAt &&
+    left.expiresAt === right.expiresAt &&
+    audiencesMatch
+  );
+}
+
 const videoStyles = StyleSheet.create({
   video: {
+    alignItems: "center",
+    justifyContent: "center",
+    flex: 1,
     width: "100%",
-    height: "100%",
     backgroundColor: "#17131B",
+  },
+  mediaPlaceholder: {
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  error: {
+    color: "#FFFFFF",
+    fontSize: 14,
+    textAlign: "center",
   },
 });
 
@@ -1626,12 +2598,25 @@ function createStyles(colors: SystemColors) {
       fontSize: 16,
       fontWeight: "700",
     },
-    headerSpacer: {
-      width: 40,
+    draftNavigation: {
+      flex: 1,
+      flexDirection: "row",
+      alignItems: "center",
+      justifyContent: "center",
+      gap: 8,
+    },
+    draftNavigationButton: {
+      width: 34,
+      height: 34,
+      alignItems: "center",
+      justifyContent: "center",
+      borderRadius: 17,
+      backgroundColor: "rgba(255,255,255,0.12)",
     },
     composerMedia: {
       flex: 1,
       minHeight: 0,
+      width: "100%",
       alignItems: "center",
       justifyContent: "center",
     },
@@ -1651,8 +2636,8 @@ function createStyles(colors: SystemColors) {
       textAlign: "center",
     },
     media: {
+      flex: 1,
       width: "100%",
-      height: "100%",
       backgroundColor: "#17131B",
     },
     captionPanel: {
@@ -1748,9 +2733,6 @@ function createStyles(colors: SystemColors) {
     },
     viewerTapZone: {
       flex: 1,
-    },
-    viewerTapZoneCenter: {
-      flex: 2,
     },
     viewerHeader: {
       position: "absolute",
@@ -1933,6 +2915,16 @@ function createStyles(colors: SystemColors) {
       padding: 18,
       borderRadius: 18,
       backgroundColor: "rgba(23,19,27,0.9)",
+    },
+    viewerRefreshNotice: {
+      position: "absolute",
+      top: 76,
+      left: 20,
+      right: 20,
+      alignItems: "center",
+      padding: 10,
+      borderRadius: 12,
+      backgroundColor: "rgba(23,19,27,0.82)",
     },
     deleteError: {
       position: "absolute",

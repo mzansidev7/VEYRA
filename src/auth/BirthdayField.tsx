@@ -16,11 +16,17 @@ type Props = {
   value: string;
   onChange: (value: string) => void;
   colors: SystemColors;
+  disabled?: boolean;
 };
 
 const MINIMUM_DATE = new Date(1900, 0, 1);
 
-export function BirthdayField({ value, onChange, colors }: Props) {
+export function BirthdayField({
+  value,
+  onChange,
+  colors,
+  disabled = false,
+}: Props) {
   const [open, setOpen] = useState(false);
   const [draftDate, setDraftDate] = useState(() => getPickerDate(value));
   const maximumDate = getMaximumDate();
@@ -35,6 +41,7 @@ export function BirthdayField({ value, onChange, colors }: Props) {
           value,
           min: "1900-01-01",
           max: formatDate(maximumDate),
+          disabled,
           onChange: (event: Event) =>
             onChange((event.currentTarget as HTMLInputElement).value),
           style: {
@@ -48,6 +55,7 @@ export function BirthdayField({ value, onChange, colors }: Props) {
             backgroundColor: colors.inputBackground,
             fontSize: 13,
             fontFamily: "inherit",
+            opacity: disabled ? 0.65 : 1,
           },
         })}
       </View>
@@ -79,12 +87,15 @@ export function BirthdayField({ value, onChange, colors }: Props) {
       <Pressable
         accessibilityRole="button"
         accessibilityLabel={`Birthday: ${value || "Choose your date"}`}
+        accessibilityState={{ disabled }}
+        disabled={disabled}
         onPress={openPicker}
         style={[
           styles.input,
           {
             backgroundColor: colors.inputBackground,
             borderColor: colors.border,
+            opacity: disabled ? 0.65 : 1,
           },
         ]}
       >

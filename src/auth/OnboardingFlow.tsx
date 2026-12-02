@@ -135,6 +135,7 @@ export function OnboardingFlow({
   );
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
+  const birthdayLocked = Boolean(initialProfile.profile.birthday);
   const { urls: photoUrls, error: photoLoadError } = useProfilePhotoUrls(
     profile.profile.photos,
   );
@@ -513,9 +514,12 @@ export function OnboardingFlow({
                   })
                 }
                 colors={colors}
+                disabled={birthdayLocked}
               />
               <Text style={styles.helper}>
-                Your birthday stays private. Your age is shown instead.
+                {birthdayLocked
+                  ? "Your sign-up birthday is locked. Your birthday stays private; your age is shown instead."
+                  : "Your birthday stays private. Your age is shown instead."}
               </Text>
               <View style={styles.section}>
                 <Text style={styles.question}>Gender</Text>

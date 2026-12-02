@@ -9,6 +9,7 @@ import { supabaseClient } from "../lib/supabaseClient";
 const CHAT_ATTACHMENTS_BUCKET = "chat-attachments";
 const CHAT_VIEW_ONCE_BUCKET = "chat-view-once";
 const CHAT_ATTACHMENT_MARKER = "__veyra_attachment__:";
+const MOMENT_REPLY_MARKER = "__veyra_moment_reply__:";
 const VIEW_ONCE_MARKER = "__veyra_view_once__:";
 const SIGNED_URL_LIFETIME_SECONDS = 60 * 60;
 const MAX_IMAGE_SIZE_BYTES = 10 * 1024 * 1024;
@@ -49,6 +50,14 @@ export type ChatMessageReaction = {
   reactedByMe: boolean;
 };
 
+export type ChatMomentReply = {
+  momentId: string;
+  authorId: string;
+  mediaType: "image" | "video" | "text";
+  caption: string;
+  expiresAt: string;
+};
+
 export type ChatPerson = {
   id: string;
   name: string;
@@ -69,6 +78,7 @@ export type ChatMessage = {
   body: string;
   hasCaption?: boolean;
   replyQuote: string | null;
+  momentReply?: ChatMomentReply | null;
   reactions: ChatMessageReaction[];
   attachment: ChatAttachment | null;
   attachments: ChatAttachment[];
@@ -419,6 +429,9 @@ function isChatMessageCache(value: unknown): value is ChatMessage {
     typeof value.body === "string" &&
     (value.hasCaption === undefined || typeof value.hasCaption === "boolean") &&
     (value.replyQuote === null || typeof value.replyQuote === "string") &&
+    (value.momentReply === undefined ||
+      value.momentReply === null ||
+      isChatMomentReplyCache(value.momentReply)) &&
     Array.isArray(value.reactions) &&
     value.reactions.every(isChatReactionCache) &&
     (value.attachment === null || isChatAttachmentCache(value.attachment)) &&
@@ -432,6 +445,20 @@ function isChatMessageCache(value: unknown): value is ChatMessage {
       typeof value.viewOnceExpiresAt === "string") &&
     typeof value.createdAt === "string" &&
     (value.readAt === null || typeof value.readAt === "string")
+  );
+}
+
+function isChatMomentReplyCache(value: unknown): value is ChatMomentReply {
+  return (
+    isRecord(value) &&
+    typeof value.momentId === "string" &&
+    typeof value.authorId === "string" &&
+    (value.mediaType === "image" ||
+      value.mediaType === "video" ||
+      value.mediaType === "text") &&
+    typeof value.caption === "string" &&
+    typeof value.expiresAt === "string" &&
+    Number.isFinite(Date.parse(value.expiresAt))
   );
 }
 
@@ -596,10 +623,14 @@ export async function getConversationMessages(
 export async function sendConversationMessage(
   conversationId: string,
   body: string,
+  momentReply?: ChatMomentReply | null,
 ): Promise<ChatMessage> {
+  const messageBody = momentReply
+    ? encodeMomentReplyBody(body, momentReply)
+    : body;
   const { data, error } = await getClient().rpc(
     "send_conversation_message",
-    { p_conversation_id: conversationId, p_body: body },
+    { p_conversation_id: conversationId, p_body: messageBody },
   );
   if (error) throw new Error(`Could not send message: ${error.message}`);
   return signMessageAttachment(normalizeMessage(data));
@@ -746,6 +777,7 @@ export async function sendConversationDraft(
   replyQuote: string | null,
   attachments: ChatDraftAttachment[],
   onUploadProgress: (completed: number, total: number) => void,
+  momentReply?: ChatMomentReply | null,
 ): Promise<ChatMessage> {
   if (attachments.length > 5) {
     throw new Error("A message can include up to five photos or videos.");
@@ -807,6 +839,14 @@ export async function sendConversationDraft(
       kind: "draft",
       text: text.trim(),
       replyQuote,
+      ...(momentReply
+        ? {
+            momentReply: {
+              ...momentReply,
+              caption: momentReply.caption.slice(0, 240),
+            },
+          }
+        : {}),
       items: mediaItems,
     })}`;
     if (body.length > 2000) {
@@ -1312,6 +1352,7 @@ function normalizeMessage(value: unknown): ChatMessage {
     throw new Error("The View Once attachment details were invalid.");
   }
   const draft = parseDraftAttachmentBody(rawBody);
+  const parsedMomentReply = parseMomentReplyBody(rawBody);
   const metadata = normalizeViewOnceItems(value.view_once_items);
   const attachments = legacyViewOnce && viewOnceKind
     ? [{
@@ -1358,9 +1399,10 @@ function normalizeMessage(value: unknown): ChatMessage {
       ? draft.text || getAttachmentMessageLabel(draft.attachments)
       : attachments.length > 0
       ? getAttachmentMessageLabel(attachments)
-      : parsedReply?.text ?? rawBody,
+      : parsedMomentReply?.text ?? parsedReply?.text ?? rawBody,
     hasCaption: draft ? draft.text.trim().length > 0 : false,
     replyQuote: draft?.replyQuote ?? parsedReply?.quote ?? null,
+    momentReply: draft?.momentReply ?? parsedMomentReply?.momentReply ?? null,
     reactions: normalizeMessageReactions(value.reactions),
     attachment: attachmentsWithStatus[0]
       ? { ...attachmentsWithStatus[0], url: "" }
@@ -1485,6 +1527,42 @@ function isChatReactionValue(value: unknown): value is ChatReactionValue {
 
 const REPLY_MESSAGE_MARKER = "__veyra_reply__:";
 
+function encodeMomentReplyBody(
+  text: string,
+  momentReply: ChatMomentReply,
+): string {
+  const body = `${MOMENT_REPLY_MARKER}${JSON.stringify({
+    text,
+    momentReply: { ...momentReply, caption: momentReply.caption.slice(0, 240) },
+  })}`;
+  if (body.length > 2000) {
+    throw new Error(
+      "This Moment reply is too long to send. Shorten your reply and try again.",
+    );
+  }
+  return body;
+}
+
+function parseMomentReplyBody(
+  body: string,
+): { text: string; momentReply: ChatMomentReply } | null {
+  if (!body.startsWith(MOMENT_REPLY_MARKER)) return null;
+  let value: unknown;
+  try {
+    value = JSON.parse(body.slice(MOMENT_REPLY_MARKER.length));
+  } catch {
+    return null;
+  }
+  if (
+    !isRecord(value) ||
+    typeof value.text !== "string" ||
+    !isChatMomentReplyCache(value.momentReply)
+  ) {
+    return null;
+  }
+  return { text: value.text, momentReply: value.momentReply };
+}
+
 function parseReplyMessageBody(
   body: string,
 ): { quote: string; text: string } | null {
@@ -1547,6 +1625,7 @@ function parseDraftAttachmentBody(
 ): {
   text: string;
   replyQuote: string | null;
+  momentReply: ChatMomentReply | null;
   attachments: Omit<ChatAttachment, "url">[];
 } | null {
   if (!body.startsWith(CHAT_ATTACHMENT_MARKER)) return null;
@@ -1567,6 +1646,11 @@ function parseDraftAttachmentBody(
   ) {
     return null;
   }
+  const momentReply = value.momentReply === undefined
+    ? null
+    : isChatMomentReplyCache(value.momentReply)
+      ? value.momentReply
+      : null;
   const attachments: Omit<ChatAttachment, "url">[] = [];
   for (const [attachmentIndex, item] of value.items.entries()) {
     if (
@@ -1595,6 +1679,7 @@ function parseDraftAttachmentBody(
   return {
     text: value.text,
     replyQuote: typeof value.replyQuote === "string" ? value.replyQuote : null,
+    momentReply,
     attachments,
   };
 }

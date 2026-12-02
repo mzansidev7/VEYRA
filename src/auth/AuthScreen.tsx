@@ -39,6 +39,7 @@ type Props = {
     email: string,
     password: string,
     mode: AuthFormMode,
+    birthday: string | null,
   ) => Promise<EmailSignupResult>;
   onResetPassword: (email: string) => Promise<void>;
   onResendConfirmation: (email: string) => Promise<void>;
@@ -171,7 +172,14 @@ export function AuthScreen({
       setError("Choose a password with at least 8 characters.");
       return;
     }
-    void run(() => onEmail(email.trim(), password, mode));
+    void run(() =>
+      onEmail(
+        email.trim(),
+        password,
+        mode,
+        mode === "sign-up" ? birthday : null,
+      )
+    );
   };
 
   const sendPasswordReset = () => {
@@ -546,13 +554,11 @@ function PrimaryButton({
   label,
   loading,
   onPress,
-  leading,
 }: {
   disabled: boolean;
   label: string;
   loading: boolean;
   onPress: () => void;
-  leading?: ReactNode;
 }) {
   return (
     <Pressable
@@ -560,7 +566,7 @@ function PrimaryButton({
       disabled={disabled}
       onPress={onPress}
       style={({ pressed }) => [
-        styles.loginButton,
+        styles.signupButton,
         disabled && styles.disabledButton,
         pressed && styles.pressed,
       ]}
@@ -574,11 +580,7 @@ function PrimaryButton({
           loaderShown={false}
         />
       ) : (
-        <View style={styles.buttonContents}>
-          <View style={styles.buttonIcon}>{leading}</View>
-          <Text style={styles.loginButtonText}>{label}</Text>
-          <View style={styles.buttonIcon} />
-        </View>
+        <Text style={styles.signupText}>{label}</Text>
       )}
     </Pressable>
   );
@@ -847,30 +849,44 @@ const styles = StyleSheet.create({
   },
   formContent: {
     flexGrow: 1,
-    paddingHorizontal: 25,
-    paddingTop: 20,
+    alignItems: "center",
+    paddingHorizontal: 20,
+    paddingTop: 14,
     paddingBottom: 30,
   },
   formTop: {
+    width: "100%",
+    maxWidth: 520,
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
+    alignSelf: "center",
   },
   backButton: {
-    minWidth: 65,
-    paddingVertical: 10,
+    minHeight: 40,
+    alignItems: "center",
+    justifyContent: "center",
+    paddingHorizontal: 14,
+    borderWidth: 1,
+    borderColor: "rgba(255,255,255,0.2)",
+    borderRadius: 20,
+    backgroundColor: "rgba(255,255,255,0.08)",
   },
   backText: {
     color: "#F2F1FF",
     fontSize: 13,
+    fontWeight: "600",
   },
   formLogo: {
     width: 82,
     height: 48,
   },
   formHero: {
-    marginTop: 60,
-    marginBottom: 26,
+    width: "100%",
+    maxWidth: 520,
+    marginTop: 34,
+    marginBottom: 22,
+    alignSelf: "center",
   },
   eyebrow: {
     color: "#FF8ABC",
@@ -893,41 +909,46 @@ const styles = StyleSheet.create({
     marginTop: 9,
   },
   form: {
-    gap: 9,
-    padding: 18,
-    borderRadius: 20,
-    backgroundColor: "rgba(26, 19, 20, 0.73)",
+    width: "100%",
+    maxWidth: 520,
+    gap: 11,
+    alignSelf: "center",
+    padding: 22,
+    borderWidth: 1,
+    borderColor: "rgba(247,195,221,0.2)",
+    borderRadius: 24,
+    backgroundColor: "rgba(27, 24, 43, 0.84)",
   },
   inputLabel: {
     color: "#E8D8D6",
-    fontSize: 9,
+    fontSize: 10,
     fontWeight: "700",
-    letterSpacing: 1.2,
-    marginTop: 4,
+    letterSpacing: 1.1,
+    marginTop: 2,
   },
   input: {
-    minHeight: 50,
-    paddingHorizontal: 14,
+    minHeight: 54,
+    paddingHorizontal: 15,
     borderWidth: 1,
-    borderColor: "rgba(255,255,255,0.34)",
-    borderRadius: 12,
+    borderColor: "rgba(255,255,255,0.23)",
+    borderRadius: 14,
     color: "#F2F1FF",
-    backgroundColor: "rgba(255,255,255,0.08)",
+    backgroundColor: "rgba(255,255,255,0.07)",
     fontSize: 14,
   },
   passwordInput: {
-    minHeight: 50,
+    minHeight: 54,
     flexDirection: "row",
     alignItems: "center",
     borderWidth: 1,
-    borderColor: "rgba(255,255,255,0.34)",
-    borderRadius: 12,
-    backgroundColor: "rgba(255,255,255,0.08)",
+    borderColor: "rgba(255,255,255,0.23)",
+    borderRadius: 14,
+    backgroundColor: "rgba(255,255,255,0.07)",
   },
   passwordTextInput: {
     flex: 1,
-    minHeight: 48,
-    paddingHorizontal: 14,
+    minHeight: 52,
+    paddingHorizontal: 15,
     color: "#F2F1FF",
     fontSize: 14,
   },

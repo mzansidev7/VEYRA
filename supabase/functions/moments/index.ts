@@ -27,6 +27,12 @@ type FeedRow = {
   avatar_path: string | null;
   moment_count: number;
   latest_moment_at: string;
+  viewed_statuses: boolean[];
+};
+
+type MomentMediaPurgeRow = {
+  id: string;
+  storage_path: string;
 };
 
 type MomentRow = {
@@ -155,6 +161,7 @@ Deno.serve(async (request: Request) => {
           isOwn: row.author_id === user.id,
           momentCount: row.moment_count,
           latestMomentAt: row.latest_moment_at,
+          viewedStatuses: row.viewed_statuses,
         })),
       },
       200,
@@ -434,29 +441,60 @@ Deno.serve(async (request: Request) => {
     }
     const storagePath = deleteDetails.storage_path;
 
-    if (!deleteDetails.retained && typeof storagePath === "string") {
-      const { error: storageError } = await adminClient.storage
-        .from("moments")
-        .remove([storagePath]);
-      if (storageError) {
-        console.error("Could not delete Moment media.", storageError);
-        return jsonResponse({ error: "Moment media could not be deleted." }, 500);
-      }
-    }
-
-    const { data: deleted, error: deleteError } = await userClient.rpc(
+    const { data: deletion, error: deleteError } = await userClient.rpc(
       "delete_moment_record",
       {
         p_moment_id: body.momentId,
         p_storage_path: storagePath,
       },
     );
-    if (deleteError || deleted !== true) {
+    if (deleteError) {
+      if (deleteError.code === "23503" || deleteError.code === "55000") {
+        return jsonResponse(
+          { error: "A retention hold was added. Refresh Moments and try again." },
+          409,
+        );
+      }
       console.error("Could not delete the Moment record.", deleteError);
       return jsonResponse({ error: "The Moment could not be deleted." }, 500);
     }
+    if (
+      !isRecord(deletion) ||
+      deletion.deleted !== true ||
+      typeof deletion.retained !== "boolean" ||
+      (deletion.purge_id !== null &&
+        (typeof deletion.purge_id !== "string" ||
+          !UUID_PATTERN.test(deletion.purge_id)))
+    ) {
+      console.error("The Moment deletion response was invalid.");
+      return jsonResponse({ error: "The Moment could not be deleted." }, 500);
+    }
+
+    let mediaCleanupPending = false;
+    if (
+      !deletion.retained &&
+      typeof deletion.purge_id === "string" &&
+      typeof storagePath === "string"
+    ) {
+      try {
+        await purgeMomentMedia(adminClient, [{
+          id: deletion.purge_id,
+          storage_path: storagePath,
+        }]);
+      } catch (cleanupError) {
+        mediaCleanupPending = true;
+        console.error(
+          "Moment deleted; media cleanup was queued for retry.",
+          cleanupError,
+        );
+      }
+    }
     return jsonResponse(
-      { deleted: true, retainedForRetention: deleteDetails.retained },
+      {
+        deleted: true,
+        retainedForRetention: deletion.retained,
+        mediaCleanupPending,
+      },
       200,
     );
   }
@@ -583,55 +621,20 @@ async function serveAuthorizedMomentMedia(
 async function cleanupExpiredMoments(
   adminClient: ReturnType<typeof createClient>,
 ): Promise<{ mediaRecords: number; textRecords: number }> {
-  const { data, error } = await adminClient.rpc("get_expired_moment_paths");
-  if (error) {
-    console.error("Could not check for expired Moment media.", error);
-    throw new Error("Could not check for expired Moment media.");
-  }
-  if (!Array.isArray(data)) {
-    throw new Error("The expired Moments response was invalid.");
-  }
-  const paths = data.flatMap((row) => {
-    if (!isRecord(row)) {
-      throw new Error("An expired Moment record was invalid.");
-    }
-    return typeof row.storage_path === "string" ? [row.storage_path] : [];
-  });
-  if (paths.length > 0) {
-    const { error: storageError } = await adminClient.storage
-      .from("moments")
-      .remove(paths);
-    if (storageError) {
-      console.error("Could not remove expired Moment media.", storageError);
-      throw new Error("Could not remove expired Moment media.");
-    }
-
-    const { data: deletedMediaRecords, error: deleteError } = await adminClient.rpc(
-      "delete_expired_moments",
-      { p_storage_paths: paths },
-    );
-    if (deleteError) {
-      console.error("Could not clean expired Moment records.", deleteError);
-      throw new Error("Could not clean expired Moment records.");
-    }
-    if (typeof deletedMediaRecords !== "number") {
-      throw new Error("The expired Moment cleanup response was invalid.");
-    }
-    const { data: deletedTextRecords, error: textDeleteError } =
-      await adminClient.rpc("delete_expired_text_moments");
-    if (textDeleteError) {
-      console.error("Could not clean expired text Moments.", textDeleteError);
-      throw new Error("Could not clean expired text Moments.");
-    }
-    if (typeof deletedTextRecords !== "number") {
-      throw new Error("The expired text Moment cleanup response was invalid.");
-    }
-    return { mediaRecords: deletedMediaRecords, textRecords: deletedTextRecords };
-  }
-
-  const { data: deletedTextRecords, error: textDeleteError } = await adminClient.rpc(
-    "delete_expired_text_moments",
+  const { data: queuedCount, error: queueError } = await adminClient.rpc(
+    "queue_expired_moment_media_purges",
   );
+  if (queueError) {
+    console.error("Could not queue expired Moment media.", queueError);
+    throw new Error("Could not queue expired Moment media.");
+  }
+  if (typeof queuedCount !== "number") {
+    throw new Error("The expired Moment queue response was invalid.");
+  }
+
+  const mediaRecords = await purgePendingMomentMedia(adminClient);
+  const { data: deletedTextRecords, error: textDeleteError } =
+    await adminClient.rpc("delete_expired_text_moments");
   if (textDeleteError) {
     console.error("Could not clean expired text Moments.", textDeleteError);
     throw new Error("Could not clean expired text Moments.");
@@ -639,7 +642,65 @@ async function cleanupExpiredMoments(
   if (typeof deletedTextRecords !== "number") {
     throw new Error("The expired text Moment cleanup response was invalid.");
   }
-  return { mediaRecords: 0, textRecords: deletedTextRecords };
+  return {
+    mediaRecords,
+    textRecords: deletedTextRecords,
+  };
+}
+
+async function purgePendingMomentMedia(
+  adminClient: ReturnType<typeof createClient>,
+): Promise<number> {
+  const { data, error } = await adminClient.rpc(
+    "get_pending_moment_media_purges",
+  );
+  if (error) {
+    console.error("Could not load queued Moment media purges.", error);
+    throw new Error("Could not load queued Moment media purges.");
+  }
+  if (!Array.isArray(data)) {
+    throw new Error("The queued Moment media response was invalid.");
+  }
+
+  const rows: MomentMediaPurgeRow[] = data.map((row) => {
+    if (
+      !isRecord(row) ||
+      typeof row.id !== "string" ||
+      !UUID_PATTERN.test(row.id) ||
+      typeof row.storage_path !== "string"
+    ) {
+      throw new Error("A queued Moment media purge was invalid.");
+    }
+    return { id: row.id, storage_path: row.storage_path };
+  });
+  return purgeMomentMedia(adminClient, rows);
+}
+
+async function purgeMomentMedia(
+  adminClient: ReturnType<typeof createClient>,
+  rows: MomentMediaPurgeRow[],
+): Promise<number> {
+  if (rows.length === 0) return 0;
+  const { error: storageError } = await adminClient.storage
+    .from("moments")
+    .remove(rows.map((row) => row.storage_path));
+  if (storageError) {
+    console.error("Could not remove queued Moment media.", storageError);
+    throw new Error("Could not remove queued Moment media.");
+  }
+
+  const { data: completedCount, error: completionError } =
+    await adminClient.rpc("complete_moment_media_purges", {
+      p_purge_ids: rows.map((row) => row.id),
+    });
+  if (completionError) {
+    console.error("Could not complete Moment media purges.", completionError);
+    throw new Error("Could not complete Moment media purges.");
+  }
+  if (typeof completedCount !== "number" || completedCount !== rows.length) {
+    throw new Error("The Moment media purge completion response was invalid.");
+  }
+  return completedCount;
 }
 
 async function signOptionalProfilePhotos(
@@ -686,7 +747,10 @@ function normalizeFeedRows(value: unknown): FeedRow[] {
       !Number.isInteger(entry.moment_count) ||
       entry.moment_count < 1 ||
       typeof entry.latest_moment_at !== "string" ||
-      Number.isNaN(Date.parse(entry.latest_moment_at))
+      Number.isNaN(Date.parse(entry.latest_moment_at)) ||
+      !Array.isArray(entry.viewed_statuses) ||
+      entry.viewed_statuses.length !== entry.moment_count ||
+      !entry.viewed_statuses.every((viewed) => typeof viewed === "boolean")
     ) {
       throw new Error("Invalid author record.");
     }
@@ -702,6 +766,7 @@ function normalizeFeedRows(value: unknown): FeedRow[] {
       avatar_path: entry.avatar_path,
       moment_count: entry.moment_count,
       latest_moment_at: entry.latest_moment_at,
+      viewed_statuses: entry.viewed_statuses,
     };
   });
 }

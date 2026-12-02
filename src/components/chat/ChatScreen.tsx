@@ -1,10 +1,4 @@
-import {
-  useCallback,
-  useEffect,
-  useMemo,
-  useRef,
-  useState,
-} from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ComponentRef, ComponentType, ReactNode } from "react";
 import { isRunningInExpoGo } from "expo";
 import {
@@ -87,7 +81,16 @@ import {
 import { IdentityVerifiedBadge } from "../IdentityVerifiedBadge";
 import { ProfilePhotoGallery } from "../ProfilePhotoGallery";
 import { MomentsFeature } from "../moments/MomentsFeature";
+import { MomentStatusRing, type MomentPreview } from "../moments/MomentsStrip";
 import { blockUser } from "../../data/privacySettings";
+import {
+  getMomentsFeed,
+  getMomentsFeedMemoryCache,
+  preloadMomentsFeedCache,
+  saveMomentsFeedCache,
+  subscribeToMomentChanges,
+  type MomentAuthor,
+} from "../../data/moments";
 import { reportChatMessage } from "../../data/support";
 import EmojiPicker from "../../lib/EmojiPicker";
 import {
@@ -129,6 +132,7 @@ import {
   type ChatAttachment,
   type ChatDraftAttachment,
   type ChatMessage,
+  type ChatMomentReply,
   type ChatReactionValue,
   type ChatPerson,
   type NewChatMatch,
@@ -213,6 +217,7 @@ const VOICE_RECORDING_OPTIONS = {
   directory: "document" as const,
   isMeteringEnabled: true,
 };
+const MOMENT_FEED_REFRESH_MS = 4 * 60 * 1000;
 const NATIVE_VIDEO_CALLS = Platform.OS !== "web" && !isRunningInExpoGo();
 const NATIVE_SCREEN_PROTECTION = Platform.OS !== "web" && !isRunningInExpoGo();
 const STARTER_PROMPTS = [
@@ -233,6 +238,80 @@ const MESSAGE_REACTIONS: {
   { value: "celebrate", emoji: "🎉", label: "Celebrate" },
   { value: "support", emoji: "🙌", label: "Support" },
 ];
+
+function MomentReplyCard({
+  momentReply,
+  isMine,
+  colors,
+}: {
+  momentReply: ChatMomentReply;
+  isMine: boolean;
+  colors: SystemColors;
+}) {
+  const [isExpired, setIsExpired] = useState(
+    Date.now() >= Date.parse(momentReply.expiresAt),
+  );
+
+  useEffect(() => {
+    const expiresAt = Date.parse(momentReply.expiresAt);
+    const timeout = setTimeout(
+      () => setIsExpired(Date.now() >= expiresAt),
+      Math.max(0, expiresAt - Date.now()),
+    );
+    return () => clearTimeout(timeout);
+  }, [momentReply.expiresAt]);
+
+  const mediaLabel = momentReply.mediaType === "text"
+    ? "Text Moment"
+    : `${momentReply.mediaType === "video" ? "Video" : "Photo"} Moment`;
+
+  return (
+    <View style={momentReplyStyles.container}>
+      <View style={momentReplyStyles.heading}>
+        <Sparkles color={CHAT_ACCENT} size={12} />
+        <Text style={momentReplyStyles.headingText}>{mediaLabel}</Text>
+      </View>
+      <Text
+        numberOfLines={2}
+        style={[
+          momentReplyStyles.caption,
+          { color: isMine ? "#252642" : colors.textSecondary },
+        ]}
+      >
+        {isExpired
+          ? "Moment expired"
+          : momentReply.caption.trim() || mediaLabel}
+      </Text>
+    </View>
+  );
+}
+
+const momentReplyStyles = StyleSheet.create({
+  container: {
+    paddingHorizontal: 9,
+    paddingVertical: 6,
+    marginBottom: 6,
+    borderLeftWidth: 2,
+    borderLeftColor: CHAT_ACCENT,
+    borderRadius: 3,
+    backgroundColor: "rgba(233, 139, 120, 0.10)",
+  },
+  heading: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    marginBottom: 2,
+  },
+  headingText: {
+    color: CHAT_ACCENT,
+    fontSize: 10,
+    fontWeight: "700",
+  },
+  caption: {
+    fontSize: 10,
+    lineHeight: 14,
+  },
+});
 
 export function ChatScreen({
   userId,
@@ -274,6 +353,13 @@ export function ChatScreen({
   >("search");
   const [isFilterPanelVisible, setIsFilterPanelVisible] = useState(true);
   const [isMomentsPageVisible, setIsMomentsPageVisible] = useState(false);
+  const [initialMomentAuthor, setInitialMomentAuthor] =
+    useState<MomentPreview | null>(null);
+  const [momentAuthors, setMomentAuthors] = useState<MomentAuthor[]>(
+    () => getMomentsFeedMemoryCache(userId) ?? [],
+  );
+  const momentAuthorsRef = useRef(momentAuthors);
+  const momentAvatarRefreshAt = useRef(Date.now() - MOMENT_FEED_REFRESH_MS);
   const [search, setSearch] = useState("");
   const [pinEntryMode, setPinEntryMode] = useState(false);
   const [pinValue, setPinValue] = useState("");
@@ -305,6 +391,8 @@ export function ChatScreen({
   >(null);
   const [mediaSendFailed, setMediaSendFailed] = useState(false);
   const [replyTarget, setReplyTarget] = useState<ChatMessage | null>(null);
+  const [pendingMomentReply, setPendingMomentReply] =
+    useState<ChatMomentReply | null>(null);
   const [messageMenuTarget, setMessageMenuTarget] =
     useState<ChatMessage | null>(null);
   const [isAttachmentMenuVisible, setIsAttachmentMenuVisible] = useState(false);
@@ -335,6 +423,120 @@ export function ChatScreen({
   const [notice, setNotice] = useState("");
   const [messageError, setMessageError] = useState("");
   const lockedChatCacheAuthorized = useRef(false);
+  useEffect(() => {
+    let active = true;
+    let hasFreshFeedResponse = false;
+    let refreshInFlight = false;
+    let refreshPending = false;
+    let refreshTimer: ReturnType<typeof setTimeout> | null = null;
+    const cachedAuthors = getMomentsFeedMemoryCache(userId) ?? [];
+    momentAuthorsRef.current = cachedAuthors;
+    momentAvatarRefreshAt.current = Date.now() - MOMENT_FEED_REFRESH_MS;
+    setMomentAuthors(cachedAuthors);
+    const updateAuthors = (authors: MomentAuthor[]) => {
+      const current = momentAuthorsRef.current;
+      const sameFeed = haveSameMomentAuthors(current, authors);
+      const avatarsChanged = current.some(
+        (author, index) => author.avatarUrl !== authors[index]?.avatarUrl,
+      );
+      const hasNewAvatar = authors.some(
+        (author, index) =>
+          current[index]?.avatarUrl === null && author.avatarUrl,
+      );
+      if (
+        !sameFeed ||
+        (avatarsChanged &&
+          (hasNewAvatar ||
+            Date.now() - momentAvatarRefreshAt.current >=
+              MOMENT_FEED_REFRESH_MS))
+      ) {
+        momentAvatarRefreshAt.current = Date.now();
+        momentAuthorsRef.current = authors;
+        setMomentAuthors(authors);
+      }
+    };
+    const refresh = async () => {
+      if (refreshInFlight) {
+        refreshPending = true;
+        return;
+      }
+      refreshInFlight = true;
+      try {
+        const authors = await getMomentsFeed();
+        if (!active) return;
+        hasFreshFeedResponse = true;
+        updateAuthors(authors);
+        void saveMomentsFeedCache(userId, authors).catch(
+          (cacheError: unknown) => {
+            console.error("Could not cache the Moments feed.", cacheError);
+          },
+        );
+      } catch (feedError) {
+        if (active)
+          console.error("Could not refresh the Moments feed.", feedError);
+      } finally {
+        refreshInFlight = false;
+        if (active && refreshPending) {
+          refreshPending = false;
+          void refresh();
+        }
+      }
+    };
+    void preloadMomentsFeedCache(userId)
+      .then((cachedAuthors) => {
+        if (!active || hasFreshFeedResponse || !cachedAuthors) return;
+        updateAuthors(cachedAuthors);
+      })
+      .catch((cacheError: unknown) => {
+        console.error("Could not preload saved Moments.", cacheError);
+      });
+    void refresh();
+    const unsubscribe = subscribeToMomentChanges(
+      () => {
+        if (refreshTimer) clearTimeout(refreshTimer);
+        refreshTimer = setTimeout(() => {
+          refreshTimer = null;
+          void refresh();
+        }, 200);
+      },
+      (realtimeError) => {
+        console.error(
+          "Moments realtime updates are unavailable.",
+          realtimeError,
+        );
+      },
+    );
+    const interval = setInterval(() => void refresh(), MOMENT_FEED_REFRESH_MS);
+    return () => {
+      active = false;
+      unsubscribe();
+      clearInterval(interval);
+      if (refreshTimer) clearTimeout(refreshTimer);
+    };
+  }, [userId]);
+
+  const momentAuthorsById = useMemo(
+    () => new Map(momentAuthors.map((author) => [author.authorId, author])),
+    [momentAuthors],
+  );
+  const openConversationAvatar = useCallback(
+    (person: ChatPerson, author: MomentAuthor | undefined) => {
+      if (!author) {
+        setProfilePerson(person);
+        return;
+      }
+      setInitialMomentAuthor({
+        id: author.authorId,
+        displayName: author.displayName,
+        avatarUrl: author.avatarUrl,
+        momentCount: author.momentCount,
+        viewedStatuses: author.viewedStatuses,
+      });
+      setIsMomentsPageVisible(true);
+    },
+    [],
+  );
+
   const revokeLockedChatView = useCallback(() => {
     if (lockedAccessTimer.current) {
       clearTimeout(lockedAccessTimer.current);
@@ -549,8 +751,7 @@ export function ChatScreen({
       const requestId = ++messagesRequestId.current;
       setMessageError("");
       const isLockedConversation =
-        activeConversation?.id === conversationId &&
-        activeConversation.locked;
+        activeConversation?.id === conversationId && activeConversation.locked;
       if (cachedConversationUserId.current !== userId) {
         cachedConversationIds.current.clear();
         cachedConversationUserId.current = userId;
@@ -600,11 +801,7 @@ export function ChatScreen({
         setMessages(nextMessages);
         setIsLoadingMessages(false);
         if (isLockedConversation && lockedChatCacheAuthorized.current) {
-          saveSessionLockedMessagesCache(
-            userId,
-            conversationId,
-            nextMessages,
-          );
+          saveSessionLockedMessagesCache(userId, conversationId, nextMessages);
           cachedConversationIds.current.add(`${cacheConversationKey}:locked`);
         } else if (!isLockedConversation) {
           try {
@@ -1235,6 +1432,8 @@ export function ChatScreen({
       setUnreadDividerCount(0);
       setDraft("");
       setMediaDrafts([]);
+      setReplyTarget(null);
+      setPendingMomentReply(null);
       setUploadProgress("");
       setUploadProgressPercent(null);
       setMediaSendFailed(false);
@@ -1273,7 +1472,11 @@ export function ChatScreen({
   );
 
   const replyToMomentAuthor = useCallback(
-    (authorId: string, message: string) => {
+    (
+      authorId: string,
+      message: string,
+      momentReply: ChatMomentReply,
+    ) => {
       const conversation = feed?.conversations.find(
         (item) => item.person.id === authorId,
       );
@@ -1295,8 +1498,11 @@ export function ChatScreen({
           person: newMatch.person,
         });
       }
+      setReplyTarget(null);
+      setPendingMomentReply(momentReply);
       setDraft(message);
       setIsMomentsPageVisible(false);
+      setInitialMomentAuthor(null);
       setTimeout(() => composerInputRef.current?.focus(), 350);
     },
     [feed, openConversation],
@@ -1581,6 +1787,10 @@ export function ChatScreen({
     const text = draft.trim();
     if (!conversation || (!text && mediaDrafts.length === 0) || isSending)
       return;
+    const momentReply =
+      pendingMomentReply?.authorId === conversation.person.id
+        ? pendingMomentReply
+        : null;
     const replyText = replyTarget
       ? replyTarget.body.replace(/\s+/g, " ").trim().slice(0, 160)
       : null;
@@ -1609,12 +1819,14 @@ export function ChatScreen({
                 : `Uploading ${completed + 1} of ${total} attachments…`,
             );
           },
+          momentReply,
         );
         setMessages((current) => [...current, saved]);
         setDraft("");
         setMediaDrafts([]);
         setMediaSendFailed(false);
         setReplyTarget(null);
+        setPendingMomentReply(null);
         void loadMessages(conversation.id, false);
         void loadFeed(true);
       } catch (sendError) {
@@ -1652,6 +1864,7 @@ export function ChatScreen({
       replyQuote: replyTarget
         ? replyTarget.body.replace(/\s+/g, " ").trim().slice(0, 160)
         : null,
+      momentReply,
       reactions: [],
       attachment: null,
       attachments: [],
@@ -1664,7 +1877,11 @@ export function ChatScreen({
     };
     setMessages((current) => [...current, optimisticMessage]);
     try {
-      const saved = await sendConversationMessage(conversation.id, body);
+      const saved = await sendConversationMessage(
+        conversation.id,
+        body,
+        momentReply,
+      );
       setMessages((current) =>
         current.map((message) =>
           message.id === temporaryId ? saved : message,
@@ -1672,6 +1889,7 @@ export function ChatScreen({
       );
       void loadMessages(conversation.id, false);
       setReplyTarget(null);
+      setPendingMomentReply(null);
       void loadFeed(true);
     } catch (sendError) {
       setMessages((current) =>
@@ -1693,6 +1911,7 @@ export function ChatScreen({
     loadFeed,
     loadMessages,
     mediaDrafts,
+    pendingMomentReply,
     replyTarget,
     userId,
   ]);
@@ -2256,15 +2475,6 @@ export function ChatScreen({
         <View style={styles.chatHeader}>
           <Pressable
             accessibilityRole="button"
-            accessibilityLabel="Back to messages"
-            disabled={isSending || isRecording || pendingViewOnce !== null}
-            onPress={() => setActiveConversation(null)}
-            style={styles.headerIconButton}
-          >
-            <Text style={styles.headerIcon}>‹</Text>
-          </Pressable>
-          <Pressable
-            accessibilityRole="button"
             onPress={() => setProfilePerson(activeConversation.person)}
             style={styles.chatHeaderPerson}
           >
@@ -2442,7 +2652,9 @@ export function ChatScreen({
                 setMediaSendFailed(false);
                 setMediaDrafts((current) =>
                   current.map((item) =>
-                    item.id === id ? { ...item, viewOnce: !item.viewOnce } : item,
+                    item.id === id
+                      ? { ...item, viewOnce: !item.viewOnce }
+                      : item,
                   ),
                 );
               }}
@@ -2584,6 +2796,13 @@ export function ChatScreen({
                       </Text>
                     ) : (
                       <>
+                        {message.momentReply ? (
+                          <MomentReplyCard
+                            momentReply={message.momentReply}
+                            isMine={isMine}
+                            colors={colors}
+                          />
+                        ) : null}
                         {reply ? (
                           <View style={styles.replyQuote}>
                             <Text
@@ -2620,7 +2839,8 @@ export function ChatScreen({
                                   ...item,
                                   kind: item.kind as "image" | "video",
                                 }));
-              if (selectedIndex < 0 || !gallery[selectedIndex]) return;
+                              if (selectedIndex < 0 || !gallery[selectedIndex])
+                                return;
                               setPreviewGallery(gallery);
                               setPreviewGalleryIndex(selectedIndex);
                               setPreviewAttachment(attachment);
@@ -2801,10 +3021,7 @@ export function ChatScreen({
                 style={styles.mediaDraftReviewButton}
               >
                 <Text
-                  style={[
-                    styles.mediaDraftReviewText,
-                    { color: CHAT_ACCENT },
-                  ]}
+                  style={[styles.mediaDraftReviewText, { color: CHAT_ACCENT }]}
                 >
                   Full preview
                 </Text>
@@ -3033,6 +3250,28 @@ export function ChatScreen({
                 </View>
               ))}
             </ScrollView>
+          </View>
+        ) : null}
+        {pendingMomentReply ? (
+          <View style={styles.replyComposerPreview}>
+            <View style={styles.replyComposerAccent} />
+            <View style={styles.replyComposerCopy}>
+              <Text style={styles.replyComposerLabel}>Replying to a Moment</Text>
+              <Text numberOfLines={1} style={styles.replyComposerText}>
+                {pendingMomentReply.mediaType === "text"
+                  ? pendingMomentReply.caption || "Text Moment"
+                  : pendingMomentReply.caption ||
+                    `${pendingMomentReply.mediaType === "video" ? "Video" : "Photo"} Moment`}
+              </Text>
+            </View>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Cancel Moment reply"
+              onPress={() => setPendingMomentReply(null)}
+              style={styles.replyComposerClose}
+            >
+              <X color={colors.textSecondary} size={17} />
+            </Pressable>
           </View>
         ) : null}
         {replyTarget ? (
@@ -3633,7 +3872,8 @@ export function ChatScreen({
                 onPress={() => setIsMomentsPageVisible(true)}
                 style={[styles.filterButton, styles.momentsFilterButton]}
               >
-                <Camera color="#F6DCE5" size={18} />
+                <Sparkles color="#F6DCE5" size={16} />
+                <Text style={styles.momentsFilterLabel}>Moments</Text>
               </Pressable>
             </ScrollView>
           ) : null}
@@ -3689,6 +3929,13 @@ export function ChatScreen({
                   colors={colors}
                   styles={styles}
                   onPress={() => openExistingConversation(conversation)}
+                  momentAuthor={momentAuthorsById.get(conversation.person.id)}
+                  onAvatarPress={() =>
+                    openConversationAvatar(
+                      conversation.person,
+                      momentAuthorsById.get(conversation.person.id),
+                    )
+                  }
                   isArchived={false}
                   isArchiving={false}
                   onArchive={() => {}}
@@ -3771,6 +4018,13 @@ export function ChatScreen({
                   colors={colors}
                   styles={styles}
                   onPress={() => openExistingConversation(conversation)}
+                  momentAuthor={momentAuthorsById.get(conversation.person.id)}
+                  onAvatarPress={() =>
+                    openConversationAvatar(
+                      conversation.person,
+                      momentAuthorsById.get(conversation.person.id),
+                    )
+                  }
                   isArchived={conversation.archivedAt !== null}
                   isArchiving={isArchivingConversation}
                   onArchive={() =>
@@ -3821,12 +4075,41 @@ export function ChatScreen({
           userId={userId}
           colors={colors}
           visible
-          onClose={() => setIsMomentsPageVisible(false)}
+          initialAuthor={initialMomentAuthor}
+          onClose={() => {
+            setIsMomentsPageVisible(false);
+            setInitialMomentAuthor(null);
+          }}
           canReplyToAuthor={canReplyToMomentAuthor}
           onReplyPrivately={replyToMomentAuthor}
         />
       ) : null}
     </View>
+  );
+}
+
+function haveSameMomentAuthors(
+  current: MomentAuthor[],
+  next: MomentAuthor[],
+): boolean {
+  return (
+    current.length === next.length &&
+    current.every((author, index) => {
+      const candidate = next[index];
+      return (
+        candidate !== undefined &&
+        author.authorId === candidate.authorId &&
+        author.displayName === candidate.displayName &&
+        author.isOwn === candidate.isOwn &&
+        author.momentCount === candidate.momentCount &&
+        author.latestMomentAt === candidate.latestMomentAt &&
+        author.viewedStatuses.length === candidate.viewedStatuses.length &&
+        author.viewedStatuses.every(
+          (status, statusIndex) =>
+            status === candidate.viewedStatuses[statusIndex],
+        )
+      );
+    })
   );
 }
 
@@ -3836,6 +4119,8 @@ function ConversationRow({
   colors,
   styles,
   onPress,
+  momentAuthor,
+  onAvatarPress,
   isArchived,
   isArchiving,
   onArchive,
@@ -3847,6 +4132,8 @@ function ConversationRow({
   colors: SystemColors;
   styles: ChatStyles;
   onPress: () => void;
+  momentAuthor?: MomentAuthor;
+  onAvatarPress: () => void;
   isArchived: boolean;
   isArchiving: boolean;
   onArchive: () => void;
@@ -3860,19 +4147,30 @@ function ConversationRow({
     <View style={styles.conversationRowWrap}>
       <Pressable
         accessibilityRole="button"
+        accessibilityLabel={
+          momentAuthor
+            ? `View ${conversation.person.name}'s Moments`
+            : `View ${conversation.person.name}'s profile`
+        }
+        onPress={onAvatarPress}
+        style={styles.conversationAvatar}
+      >
+        <Avatar
+          person={conversation.person}
+          size={54}
+          styles={styles}
+          colors={colors}
+          momentCount={momentAuthor?.momentCount}
+          viewedStatuses={momentAuthor?.viewedStatuses}
+        />
+        {isOnline ? <View style={styles.avatarOnlineDot} /> : null}
+      </Pressable>
+      <Pressable
+        accessibilityRole="button"
         accessibilityLabel={`Open conversation with ${conversation.person.name}${isOnline ? ", online" : ""}`}
         onPress={onPress}
         style={styles.conversationRow}
       >
-        <View style={styles.conversationAvatar}>
-          <Avatar
-            person={conversation.person}
-            size={54}
-            styles={styles}
-            colors={colors}
-          />
-          {isOnline ? <View style={styles.avatarOnlineDot} /> : null}
-        </View>
         <View style={styles.conversationCopy}>
           <View style={styles.conversationNameLine}>
             <Text numberOfLines={1} style={styles.conversationName}>
@@ -3954,11 +4252,15 @@ function Avatar({
   size,
   styles,
   colors,
+  momentCount,
+  viewedStatuses = [],
 }: {
   person: ChatPerson;
   size: number;
   styles: ChatStyles;
   colors: SystemColors;
+  momentCount?: number;
+  viewedStatuses?: boolean[];
 }) {
   const [isLoading, setIsLoading] = useState(Boolean(person.image));
 
@@ -3967,54 +4269,69 @@ function Avatar({
   }, [person.image]);
 
   return (
-    <View
-      style={[
-        styles.avatar,
-        {
-          width: size,
-          height: size,
-          borderRadius: size / 2,
-          overflow: "hidden",
-          alignItems: "center",
-          justifyContent: "center",
-          backgroundColor: colors.surfaceSecondary,
-        },
-      ]}
-    >
-      {person.image ? (
-        <>
-          <Image
-            source={{ uri: person.image }}
-            onLoadStart={() => setIsLoading(true)}
-            onLoadEnd={() => setIsLoading(false)}
-            style={{ width: size, height: size, borderRadius: size / 2 }}
+    <View style={{ position: "relative", width: size, height: size }}>
+      {momentCount ? (
+        <View
+          pointerEvents="none"
+          style={{ position: "absolute", left: -2, top: -2 }}
+        >
+          <MomentStatusRing
+            viewedStatuses={viewedStatuses}
+            momentCount={momentCount}
+            colors={colors}
+            size={size + 8}
           />
-          {isLoading ? (
-            <View
-              style={[
-                StyleSheet.absoluteFill,
-                {
-                  alignItems: "center",
-                  justifyContent: "center",
-                  backgroundColor: `${colors.background}B8`,
-                },
-              ]}
-            >
-              <VeyraLoader
-                size={Math.max(14, Math.min(22, size * 0.4))}
-                imageWidth={Math.max(12, size * 0.72)}
-                imageHeight={Math.max(12, size * 0.72)}
-                imageMarginBottom={0}
-                loaderShown={false}
-              />
-            </View>
-          ) : null}
-        </>
-      ) : (
-        <Text style={styles.avatarInitial}>
-          {person.name.trim().slice(0, 1).toUpperCase()}
-        </Text>
-      )}
+        </View>
+      ) : null}
+      <View
+        style={[
+          styles.avatar,
+          {
+            width: size,
+            height: size,
+            borderRadius: size / 2,
+            overflow: "hidden",
+            alignItems: "center",
+            justifyContent: "center",
+            backgroundColor: colors.surfaceSecondary,
+          },
+        ]}
+      >
+        {person.image ? (
+          <>
+            <Image
+              source={{ uri: person.image }}
+              onLoadStart={() => setIsLoading(true)}
+              onLoadEnd={() => setIsLoading(false)}
+              style={{ width: size, height: size, borderRadius: size / 2 }}
+            />
+            {isLoading ? (
+              <View
+                style={[
+                  StyleSheet.absoluteFill,
+                  {
+                    alignItems: "center",
+                    justifyContent: "center",
+                    backgroundColor: `${colors.background}B8`,
+                  },
+                ]}
+              >
+                <VeyraLoader
+                  size={Math.max(14, Math.min(22, size * 0.4))}
+                  imageWidth={Math.max(12, size * 0.72)}
+                  imageHeight={Math.max(12, size * 0.72)}
+                  imageMarginBottom={0}
+                  loaderShown={false}
+                />
+              </View>
+            ) : null}
+          </>
+        ) : (
+          <Text style={styles.avatarInitial}>
+            {person.name.trim().slice(0, 1).toUpperCase()}
+          </Text>
+        )}
+      </View>
     </View>
   );
 }
@@ -4549,7 +4866,10 @@ function MediaDraftPreview({
     >
       <KeyboardAvoidingView
         behavior={Platform.OS === "ios" ? "padding" : undefined}
-        style={[previewStyles.draftPreviewScreen, { backgroundColor: "#11121F" }]}
+        style={[
+          previewStyles.draftPreviewScreen,
+          { backgroundColor: "#11121F" },
+        ]}
       >
         <View style={previewStyles.draftPreviewHeader}>
           <Pressable
@@ -4661,9 +4981,7 @@ function MediaDraftPreview({
               <Pressable
                 accessibilityRole="button"
                 accessibilityLabel="Move attachment later"
-                disabled={
-                  isSending || currentIndex === attachments.length - 1
-                }
+                disabled={isSending || currentIndex === attachments.length - 1}
                 onPress={() => onMove(1)}
                 style={[
                   previewStyles.draftIconButton,
@@ -4694,7 +5012,8 @@ function MediaDraftPreview({
                 <>
                   <Send color="#252642" size={17} />
                   <Text style={previewStyles.draftSendText}>
-                    Send {attachments.length > 1 ? `(${attachments.length})` : ""}
+                    Send{" "}
+                    {attachments.length > 1 ? `(${attachments.length})` : ""}
                   </Text>
                 </>
               )}
@@ -4829,8 +5148,7 @@ function GroupedAttachmentView({
                       (item) =>
                         !item.viewOnce &&
                         (item.kind === "image" || item.kind === "video"),
-                    )
-                    .length;
+                    ).length;
                   onPreview(preview, galleryIndex);
                 }}
                 style={styles.groupedAttachmentItem}
@@ -4868,10 +5186,7 @@ function GroupedAttachmentView({
           </View>
         );
       })}
-      <MediaActionsButton
-        styles={styles}
-        onPress={onOpenMessageActions}
-      />
+      <MediaActionsButton styles={styles} onPress={onOpenMessageActions} />
     </View>
   );
 }
@@ -5072,10 +5387,7 @@ function AttachmentPreview({
             ]}
           >
             <Text
-              style={[
-                previewStyles.galleryCaptionText,
-                { color: colors.text },
-              ]}
+              style={[previewStyles.galleryCaptionText, { color: colors.text }]}
             >
               {selectedAttachment.caption}
             </Text>
@@ -6155,7 +6467,9 @@ function LockChatsPinModal({
               <Pressable
                 accessibilityRole="button"
                 accessibilityLabel={
-                  passwordVisible ? "Hide account password" : "Show account password"
+                  passwordVisible
+                    ? "Hide account password"
+                    : "Show account password"
                 }
                 disabled={busy}
                 hitSlop={8}
@@ -6220,13 +6534,13 @@ function LockChatsPinModal({
             <Pressable
               accessibilityRole="button"
               accessibilityLabel={
-                confirmationVisible ? "Hide PIN confirmation" : "Show PIN confirmation"
+                confirmationVisible
+                  ? "Hide PIN confirmation"
+                  : "Show PIN confirmation"
               }
               disabled={busy}
               hitSlop={8}
-              onPress={() =>
-                setConfirmationVisible((visible) => !visible)
-              }
+              onPress={() => setConfirmationVisible((visible) => !visible)}
               style={styles.pinInputVisibility}
             >
               {confirmationVisible ? (
@@ -7256,6 +7570,11 @@ const createStyles = (colors: SystemColors) =>
       borderColor: "#D77A90",
       backgroundColor: "#38263D",
     },
+    momentsFilterLabel: {
+      color: "#F6DCE5",
+      fontSize: 11,
+      fontWeight: "700",
+    },
     filterCount: {
       color: colors.textSecondary,
       fontSize: 9,
@@ -7387,6 +7706,11 @@ const createStyles = (colors: SystemColors) =>
     },
     conversationAvatar: {
       position: "relative",
+      width: 54,
+      height: 54,
+      alignItems: "center",
+      justifyContent: "center",
+      paddingLeft: 8,
     },
     avatarOnlineDot: {
       position: "absolute",

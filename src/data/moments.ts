@@ -1,8 +1,42 @@
 import { randomUUID } from "expo-crypto";
+import AsyncStorage from "@react-native-async-storage/async-storage";
+import { Platform } from "react-native";
+import * as LegacyFileSystem from "expo-file-system/legacy";
 import { readLocalFile } from "../lib/localFile";
 import { supabaseClient } from "../lib/supabaseClient";
 
 const MOMENTS_BUCKET = "moments";
+const MOMENTS_CACHE_KEY_PREFIX = "veyra:moments-cache:v1:";
+const MOMENT_MEDIA_CACHE_NAME = "veyra-moment-media-v1";
+const MOMENT_LIFETIME_MS = 24 * 60 * 60 * 1000;
+const PROFILE_PHOTO_URL_TTL_MS = 4 * 60 * 1000;
+const momentsFeedMemoryCache = new Map<
+  string,
+  { authors: MomentAuthor[]; cachedAt: number }
+>();
+const momentsFeedPreloadRequests = new Map<
+  string,
+  Promise<MomentAuthor[] | null>
+>();
+const momentMediaCache = new Map<
+  string,
+  { uri: string; expiresAt: number; expiryTimer: ReturnType<typeof setTimeout> }
+>();
+const momentMediaRequests = new Map<string, Promise<string>>();
+const momentMediaDirectoryRequests = new Map<string, Promise<void>>();
+const momentsByAuthorRequests = new Map<string, Promise<Moment[]>>();
+const momentsByAuthorMemoryCache = new Map<
+  string,
+  { moments: Moment[]; cachedAt: number }
+>();
+const momentViewersMemoryCache = new Map<
+  string,
+  { viewers: MomentViewerRecord[]; cachedAt: number; expiresAt: number }
+>();
+const preloadedMomentPreviewKeys = new Set<string>();
+const momentPreviewPreloadRequests = new Map<string, Promise<void>>();
+const momentViewerPreloadRequests = new Map<string, Promise<void>>();
+let webMomentMediaPrune: Promise<void> | null = null;
 const MAX_MOMENT_SIZE_BYTES = 25 * 1024 * 1024;
 const MAX_MOMENT_CAPTION_LENGTH = 500;
 
@@ -31,6 +65,7 @@ export type MomentAuthor = {
   isOwn: boolean;
   momentCount: number;
   latestMomentAt: string;
+  viewedStatuses: boolean[];
 };
 
 export type Moment = {
@@ -141,22 +176,73 @@ export async function getMomentViewers(
   if (!isRecord(data) || !Array.isArray(data.viewers)) {
     throw new Error("The Moment viewers response was invalid.");
   }
-  return data.viewers.map((viewer) => {
-    if (
-      !isRecord(viewer) ||
-      typeof viewer.displayName !== "string" ||
-      (viewer.avatarUrl !== null && typeof viewer.avatarUrl !== "string") ||
-      typeof viewer.viewedAt !== "string" ||
-      Number.isNaN(Date.parse(viewer.viewedAt))
-    ) {
-      throw new Error("A Moment viewer response was invalid.");
-    }
-    return {
-      displayName: viewer.displayName,
-      avatarUrl: viewer.avatarUrl,
-      viewedAt: viewer.viewedAt,
-    };
+  return data.viewers.map(normalizeMomentViewer);
+}
+
+export function getCachedMomentViewersMemory(
+  userId: string,
+  momentId: string,
+  momentExpiresAt: string,
+): MomentViewerRecord[] | null {
+  if (Date.parse(momentExpiresAt) <= Date.now()) return null;
+  const cached = momentViewersMemoryCache.get(`${userId}:${momentId}`);
+  if (!cached || cached.expiresAt <= Date.now()) return null;
+  const avatarIsFresh =
+    Date.now() - cached.cachedAt < PROFILE_PHOTO_URL_TTL_MS;
+  return cached.viewers.map((viewer) => ({
+    ...viewer,
+    avatarUrl: avatarIsFresh ? viewer.avatarUrl : null,
+  }));
+}
+
+export async function getCachedMomentViewers(
+  userId: string,
+  momentId: string,
+  momentExpiresAt: string,
+): Promise<MomentViewerRecord[] | null> {
+  const memoryCached = getCachedMomentViewersMemory(
+    userId,
+    momentId,
+    momentExpiresAt,
+  );
+  if (memoryCached) return memoryCached;
+  if (Date.parse(momentExpiresAt) <= Date.now()) return null;
+
+  const cacheKey = `viewers:${encodeURIComponent(momentId)}`;
+  const cached = await readMomentsCache(userId, cacheKey);
+  if (!cached) return null;
+  if (!Array.isArray(cached.value)) {
+    throw new Error("Saved Moment viewers cache is invalid.");
+  }
+  const viewers = cached.value.map(normalizeMomentViewer);
+  momentViewersMemoryCache.set(`${userId}:${momentId}`, {
+    viewers,
+    cachedAt: cached.cachedAt,
+    expiresAt: Date.parse(momentExpiresAt),
   });
+  return getCachedMomentViewersMemory(userId, momentId, momentExpiresAt);
+}
+
+export async function saveMomentViewersCache(
+  userId: string,
+  momentId: string,
+  momentExpiresAt: string,
+  viewers: MomentViewerRecord[],
+): Promise<void> {
+  const expiresAt = Date.parse(momentExpiresAt);
+  if (expiresAt <= Date.now()) return;
+  const cachedAt = Date.now();
+  const normalizedViewers = viewers.map(normalizeMomentViewer);
+  momentViewersMemoryCache.set(`${userId}:${momentId}`, {
+    viewers: normalizedViewers,
+    cachedAt,
+    expiresAt,
+  });
+  await writeMomentsCache(
+    userId,
+    `viewers:${encodeURIComponent(momentId)}`,
+    normalizedViewers,
+  );
 }
 
 export async function getMomentsFeed(): Promise<MomentAuthor[]> {
@@ -175,10 +261,133 @@ export async function getMomentsFeed(): Promise<MomentAuthor[]> {
   return data.authors.map(normalizeAuthor);
 }
 
-export async function getMomentsForAuthor(
+export function subscribeToMomentChanges(
+  onChange: () => void,
+  onError: (error: Error) => void,
+): () => void {
+  const client = getSupabaseClient();
+  const channel = client
+    .channel("moments:global", {
+      config: { broadcast: { self: false }, private: false },
+    })
+    .on("broadcast", { event: "moments_changed" }, onChange)
+    .subscribe((status, error) => {
+      if (status === "SUBSCRIBED") {
+        onChange();
+      } else if (status === "CHANNEL_ERROR" || status === "TIMED_OUT") {
+        onError(
+          error instanceof Error
+            ? error
+            : new Error(`Moments realtime subscription ${status.toLowerCase()}.`),
+        );
+      }
+    });
+
+  return () => {
+    void client.removeChannel(channel);
+  };
+}
+
+export async function getCachedMomentsFeed(
+  userId: string,
+): Promise<MomentAuthor[] | null> {
+  const memoryCached = momentsFeedMemoryCache.get(userId);
+  if (memoryCached) {
+    return applyFeedCacheFreshness(memoryCached.authors, memoryCached.cachedAt);
+  }
+  const cached = await readMomentsCache(userId, "feed");
+  if (!cached) return null;
+  if (!Array.isArray(cached.value)) {
+    throw new Error("Saved Moments feed cache is invalid.");
+  }
+  const authors = cached.value
+    .map(normalizeAuthor)
+    .filter(
+      (author) =>
+        Date.parse(author.latestMomentAt) + MOMENT_LIFETIME_MS > Date.now(),
+    );
+  momentsFeedMemoryCache.set(userId, {
+    authors,
+    cachedAt: cached.cachedAt,
+  });
+  return applyFeedCacheFreshness(authors, cached.cachedAt);
+}
+
+function applyFeedCacheFreshness(
+  authors: MomentAuthor[],
+  cachedAt: number,
+): MomentAuthor[] {
+  const discardSignedAvatars =
+    Date.now() - cachedAt >= PROFILE_PHOTO_URL_TTL_MS;
+  return authors
+    .filter(
+      (author) =>
+        Date.parse(author.latestMomentAt) + MOMENT_LIFETIME_MS > Date.now(),
+    )
+    .map((author) => ({
+      ...author,
+      avatarUrl: discardSignedAvatars ? null : author.avatarUrl,
+    }));
+}
+
+export function getMomentsFeedMemoryCache(
+  userId: string,
+): MomentAuthor[] | null {
+  const cached = momentsFeedMemoryCache.get(userId);
+  if (!cached) return null;
+  return applyFeedCacheFreshness(cached.authors, cached.cachedAt);
+}
+
+export function preloadMomentsFeedCache(
+  userId: string,
+): Promise<MomentAuthor[] | null> {
+  const memoryCached = getMomentsFeedMemoryCache(userId);
+  if (memoryCached) return Promise.resolve(memoryCached);
+  const existingRequest = momentsFeedPreloadRequests.get(userId);
+  if (existingRequest) return existingRequest;
+
+  const request = getCachedMomentsFeed(userId).finally(() => {
+    momentsFeedPreloadRequests.delete(userId);
+  });
+  momentsFeedPreloadRequests.set(userId, request);
+  return request;
+}
+
+export async function saveMomentsFeedCache(
+  userId: string,
+  authors: MomentAuthor[],
+): Promise<void> {
+  momentsFeedMemoryCache.set(userId, { authors, cachedAt: Date.now() });
+  await writeMomentsCache(userId, "feed", authors);
+}
+
+export function getMomentsForAuthor(
   authorId: string,
 ): Promise<Moment[]> {
   const client = getSupabaseClient();
+  const request = client.auth.getSession().then(({ data, error }) => {
+    if (error) {
+      throw new Error(`Could not authorize Moment access: ${error.message}`);
+    }
+    if (!data.session?.user.id) {
+      throw new Error("Sign in again to view Moments.");
+    }
+    const requestKey = `${data.session.user.id}:${authorId}`;
+    const pending = momentsByAuthorRequests.get(requestKey);
+    if (pending) return pending;
+    const authorRequest = fetchMomentsForAuthor(authorId, client).finally(() =>
+      momentsByAuthorRequests.delete(requestKey),
+    );
+    momentsByAuthorRequests.set(requestKey, authorRequest);
+    return authorRequest;
+  });
+  return request;
+}
+
+async function fetchMomentsForAuthor(
+  authorId: string,
+  client: ReturnType<typeof getSupabaseClient>,
+): Promise<Moment[]> {
   const { data, error } = await client.functions.invoke<unknown>(
     "moments",
     { body: { operation: "open", authorId } },
@@ -192,7 +401,458 @@ export async function getMomentsForAuthor(
     throw new Error("The Moments response was invalid.");
   }
   const moments = data.moments.map(normalizeMoment);
+  return addAuthorizedMediaHeaders(moments);
+}
+
+export async function preloadMomentPreviewsCache(
+  userId: string,
+  authors: MomentAuthor[],
+): Promise<void> {
+  const eligibleAuthors = authors
+    .filter(
+      (author) =>
+        Date.parse(author.latestMomentAt) + MOMENT_LIFETIME_MS > Date.now(),
+    );
+  const ownAuthor = eligibleAuthors.find((author) => author.isOwn);
+  const candidates = [
+    ...(ownAuthor ? [ownAuthor] : []),
+    ...eligibleAuthors.filter((author) => !author.isOwn).slice(0, 4),
+  ];
+  let nextCandidate = 0;
+  const workers = Array.from(
+    { length: Math.min(2, candidates.length) },
+    async () => {
+      while (nextCandidate < candidates.length) {
+        const author = candidates[nextCandidate];
+        nextCandidate += 1;
+        const cacheKey = `${userId}:${author.authorId}:${author.latestMomentAt}`;
+        const pending = momentPreviewPreloadRequests.get(cacheKey);
+        if (pending) {
+          await pending;
+          continue;
+        }
+        if (preloadedMomentPreviewKeys.has(cacheKey)) continue;
+        preloadedMomentPreviewKeys.add(cacheKey);
+        const request = (async () => {
+          try {
+            const moments = await getMomentsForAuthor(author.authorId);
+            await saveMomentsForAuthorCache(userId, author.authorId, moments);
+            await preloadMomentMediaCache(userId, moments.slice(0, 1));
+            if (author.isOwn) {
+              await preloadMomentViewersCache(userId, moments);
+            }
+          } catch (error) {
+            preloadedMomentPreviewKeys.delete(cacheKey);
+            console.error(
+              `Could not cache the preview for Moment author ${author.authorId}.`,
+              error,
+            );
+          }
+        })();
+        momentPreviewPreloadRequests.set(cacheKey, request);
+        try {
+          await request;
+        } finally {
+          momentPreviewPreloadRequests.delete(cacheKey);
+        }
+      }
+    },
+  );
+  await Promise.all(workers);
+}
+
+export async function preloadMomentViewersCache(
+  userId: string,
+  moments: Moment[],
+): Promise<void> {
+  const ownMoments = moments.filter(
+    (moment) => Date.parse(moment.expiresAt) > Date.now(),
+  );
+  let nextMoment = 0;
+  const workers = Array.from(
+    { length: Math.min(3, ownMoments.length) },
+    async () => {
+      while (nextMoment < ownMoments.length) {
+        const moment = ownMoments[nextMoment];
+        nextMoment += 1;
+        const cacheKey = `${userId}:${moment.id}`;
+        const pending = momentViewerPreloadRequests.get(cacheKey);
+        if (pending) {
+          await pending;
+          continue;
+        }
+        if (
+          getCachedMomentViewersMemory(
+            userId,
+            moment.id,
+            moment.expiresAt,
+          ) !== null
+        ) {
+          continue;
+        }
+        const request = (async () => {
+          try {
+            const viewers = await getMomentViewers(moment.id);
+            await saveMomentViewersCache(
+              userId,
+              moment.id,
+              moment.expiresAt,
+              viewers,
+            );
+          } catch (cause) {
+            throw new Error(
+              `Could not cache viewers for Moment ${moment.id}.`,
+              { cause },
+            );
+          }
+        })();
+        momentViewerPreloadRequests.set(cacheKey, request);
+        try {
+          await request;
+        } finally {
+          momentViewerPreloadRequests.delete(cacheKey);
+        }
+      }
+    },
+  );
+  await Promise.all(workers);
+}
+
+export async function getCachedMomentsForAuthor(
+  userId: string,
+  authorId: string,
+): Promise<Moment[] | null> {
+  const cacheKey = `${userId}:${authorId}`;
+  let cached = momentsByAuthorMemoryCache.get(cacheKey);
+  if (!cached) {
+    const stored = await readMomentsCache(
+      userId,
+      `author:${encodeURIComponent(authorId)}`,
+    );
+    if (!stored) return null;
+    if (!Array.isArray(stored.value)) {
+      throw new Error("Saved Moment cache is invalid.");
+    }
+    cached = {
+      moments: stored.value.map(normalizeMoment),
+      cachedAt: stored.cachedAt,
+    };
+    momentsByAuthorMemoryCache.set(cacheKey, cached);
+  }
+
+  const moments = cached.moments.filter(
+    (moment) => Date.parse(moment.expiresAt) > Date.now(),
+  );
+  if (moments.some((moment) => moment.authorId !== authorId)) {
+    throw new Error("Saved Moment cache belongs to another author.");
+  }
+  if (moments.length === 0) return null;
+  const cachedAvatarUrlIsFresh =
+    Date.now() - cached.cachedAt < PROFILE_PHOTO_URL_TTL_MS;
+  const authorizedMoments = await addAuthorizedMediaHeaders(
+    moments.map((moment) => ({
+      ...moment,
+      avatarUrl: cachedAvatarUrlIsFresh ? moment.avatarUrl : null,
+    })),
+  );
+  momentsByAuthorMemoryCache.set(cacheKey, {
+    moments: authorizedMoments,
+    cachedAt: cached.cachedAt,
+  });
+  return authorizedMoments;
+}
+
+export function getCachedMomentsForAuthorMemory(
+  userId: string,
+  authorId: string,
+): Moment[] | null {
+  const cached = momentsByAuthorMemoryCache.get(`${userId}:${authorId}`);
+  if (!cached) return null;
+  const moments = cached.moments.filter(
+    (moment) => Date.parse(moment.expiresAt) > Date.now(),
+  );
+  if (moments.some((moment) => moment.authorId !== authorId)) {
+    throw new Error("Saved Moment cache belongs to another author.");
+  }
+  if (moments.length === 0) return null;
+  const avatarIsFresh =
+    Date.now() - cached.cachedAt < PROFILE_PHOTO_URL_TTL_MS;
+  return moments.map((moment) => ({
+    ...moment,
+    avatarUrl: avatarIsFresh ? moment.avatarUrl : null,
+  }));
+}
+
+export async function saveMomentsForAuthorCache(
+  userId: string,
+  authorId: string,
+  moments: Moment[],
+): Promise<void> {
+  const cacheableMoments = moments.filter(
+    (moment) => Date.parse(moment.expiresAt) > Date.now(),
+  );
+  const persistedMoments = cacheableMoments.map(
+    ({ mediaHeaders: _mediaHeaders, ...moment }) => moment,
+  );
+  const cachedAt = Date.now();
+  momentsByAuthorMemoryCache.set(`${userId}:${authorId}`, {
+    moments: cacheableMoments,
+    cachedAt,
+  });
+  await writeMomentsCache(
+    userId,
+    `author:${encodeURIComponent(authorId)}`,
+    persistedMoments,
+  );
+}
+
+export async function getCachedMomentMediaUri(
+  userId: string,
+  moment: Pick<Moment, "id" | "mediaType" | "expiresAt">,
+  mediaUrl: string,
+  headers: Record<string, string>,
+): Promise<string> {
+  const expiresAt = Date.parse(moment.expiresAt);
+  if (expiresAt <= Date.now()) {
+    const expired = momentMediaCache.get(`${userId}:${moment.id}`);
+    if (expired) {
+      clearTimeout(expired.expiryTimer);
+      if (Platform.OS === "web") URL.revokeObjectURL(expired.uri);
+      momentMediaCache.delete(`${userId}:${moment.id}`);
+    }
+    throw new Error("This Moment has expired.");
+  }
+
+  const cacheKey = `${userId}:${moment.id}`;
+  if (Platform.OS === "web") {
+    const cached = momentMediaCache.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now()) return cached.uri;
+    if (cached) {
+      URL.revokeObjectURL(cached.uri);
+      momentMediaCache.delete(cacheKey);
+    }
+    const pending = momentMediaRequests.get(cacheKey);
+    if (pending) return pending;
+
+    const request = loadWebMomentMedia(
+      cacheKey,
+      userId,
+      moment.id,
+      mediaUrl,
+      headers,
+      expiresAt,
+    )
+      .finally(() => momentMediaRequests.delete(cacheKey));
+    momentMediaRequests.set(cacheKey, request);
+    return request;
+  }
+
+  const cacheRoot = LegacyFileSystem.cacheDirectory;
+  if (!cacheRoot) {
+    throw new Error("Moment media storage is unavailable on this device.");
+  }
+  const safeUserId = encodeURIComponent(userId);
+  const safeMomentId = moment.id.replace(/[^a-zA-Z0-9_-]/g, "_");
+  const extension = moment.mediaType === "video" ? "mp4" : "jpg";
+  const cacheDirectory = `${cacheRoot}veyra-moments/${safeUserId}/`;
+  const fileUri = `${cacheDirectory}${safeMomentId}_${expiresAt}.${extension}`;
+  const pending = momentMediaRequests.get(cacheKey);
+  if (pending) return pending;
+  const request = Promise.resolve().then(async () => {
+    let directoryRequest = momentMediaDirectoryRequests.get(cacheDirectory);
+    if (!directoryRequest) {
+      directoryRequest = (async () => {
+        if (!(await LegacyFileSystem.getInfoAsync(cacheDirectory)).exists) {
+          await LegacyFileSystem.makeDirectoryAsync(cacheDirectory, {
+            intermediates: true,
+          });
+        }
+      })().finally(() =>
+        momentMediaDirectoryRequests.delete(cacheDirectory),
+      );
+      momentMediaDirectoryRequests.set(cacheDirectory, directoryRequest);
+    }
+    await directoryRequest;
+    for (const cachedFile of await LegacyFileSystem.readDirectoryAsync(
+      cacheDirectory,
+    )) {
+      const expiry = cachedFile.match(/_(\d+)\.[^.]+$/)?.[1];
+      if (expiry && Number(expiry) <= Date.now()) {
+        await LegacyFileSystem.deleteAsync(
+          `${cacheDirectory}${cachedFile}`,
+          { idempotent: true },
+        );
+      }
+    }
+    if ((await LegacyFileSystem.getInfoAsync(fileUri)).exists) {
+      rememberNativeMomentMedia(cacheKey, fileUri, expiresAt);
+      return fileUri;
+    }
+    try {
+      const result = await LegacyFileSystem.downloadAsync(
+        mediaUrl,
+        fileUri,
+        { headers },
+      );
+      if (result.status < 200 || result.status >= 300) {
+        throw new Error(`Moment media request failed (${result.status}).`);
+      }
+      if (expiresAt <= Date.now()) {
+        await LegacyFileSystem.deleteAsync(result.uri, { idempotent: true });
+        throw new Error("This Moment has expired.");
+      }
+      rememberNativeMomentMedia(cacheKey, result.uri, expiresAt);
+      return result.uri;
+    } catch (error) {
+      await LegacyFileSystem.deleteAsync(fileUri, { idempotent: true });
+      throw error;
+    }
+  }).finally(() => momentMediaRequests.delete(cacheKey));
+  momentMediaRequests.set(cacheKey, request);
+  return request;
+}
+
+function rememberWebMomentMedia(
+  cacheKey: string,
+  uri: string,
+  expiresAt: number,
+): void {
+  const expiryTimer = setTimeout(() => {
+    const cached = momentMediaCache.get(cacheKey);
+    if (cached?.uri !== uri) return;
+    URL.revokeObjectURL(uri);
+    momentMediaCache.delete(cacheKey);
+  }, Math.max(0, expiresAt - Date.now()));
+  momentMediaCache.set(cacheKey, { uri, expiresAt, expiryTimer });
+}
+
+async function pruneWebMomentMediaCache(cache: Cache): Promise<void> {
+  for (const request of await cache.keys()) {
+    const response = await cache.match(request);
+    const expiry = Number(response?.headers.get("X-Veyra-Expires-At"));
+    if (!response || !Number.isFinite(expiry) || expiry <= Date.now()) {
+      await cache.delete(request);
+    }
+  }
+}
+
+async function loadWebMomentMedia(
+  cacheKey: string,
+  userId: string,
+  momentId: string,
+  mediaUrl: string,
+  headers: Record<string, string>,
+  expiresAt: number,
+): Promise<string> {
+  const cacheRequest =
+    typeof location === "undefined"
+      ? null
+      : `${location.origin}/.veyra-moment-media/${encodeURIComponent(userId)}/${encodeURIComponent(momentId)}`;
+  let browserCache: Cache | null = null;
+  if (cacheRequest && typeof caches !== "undefined") {
+    try {
+      browserCache = await caches.open(MOMENT_MEDIA_CACHE_NAME);
+      if (!webMomentMediaPrune) {
+        webMomentMediaPrune = pruneWebMomentMediaCache(browserCache).finally(
+          () => {
+            webMomentMediaPrune = null;
+          },
+        );
+      }
+      await webMomentMediaPrune;
+      const cachedResponse = await browserCache.match(cacheRequest);
+      const cachedExpiry = Number(
+        cachedResponse?.headers.get("X-Veyra-Expires-At"),
+      );
+      if (cachedResponse && cachedExpiry > Date.now()) {
+        const uri = URL.createObjectURL(await cachedResponse.blob());
+        rememberWebMomentMedia(cacheKey, uri, cachedExpiry);
+        return uri;
+      }
+      if (cachedResponse) await browserCache.delete(cacheRequest);
+    } catch (cacheError) {
+      console.error("Could not read the browser Moment media cache.", cacheError);
+      browserCache = null;
+    }
+  }
+
+  const response = await fetch(mediaUrl, { headers });
+  if (!response.ok) {
+    throw new Error(`Moment media request failed (${response.status}).`);
+  }
+  const blob = await response.blob();
+  if (expiresAt <= Date.now()) {
+    throw new Error("This Moment has expired.");
+  }
+  if (browserCache && cacheRequest) {
+    try {
+      await browserCache.put(
+        cacheRequest,
+        new Response(blob.slice(), {
+          headers: {
+            "Content-Type": blob.type,
+            "X-Veyra-Expires-At": String(expiresAt),
+          },
+        }),
+      );
+    } catch (cacheError) {
+      console.error("Could not persist Moment media in the browser cache.", cacheError);
+    }
+  }
+  const uri = URL.createObjectURL(blob);
+  rememberWebMomentMedia(cacheKey, uri, expiresAt);
+  return uri;
+}
+
+export async function preloadMomentMediaCache(
+  userId: string,
+  moments: Moment[],
+): Promise<void> {
+  await Promise.all(
+    moments.map(async (moment) => {
+      if (
+        moment.mediaUrl === null ||
+        moment.mediaHeaders === null ||
+        Date.parse(moment.expiresAt) <= Date.now()
+      ) {
+        return;
+      }
+      await getCachedMomentMediaUri(
+        userId,
+        moment,
+        moment.mediaUrl,
+        moment.mediaHeaders,
+      );
+    }),
+  );
+}
+
+export function getCachedMomentMediaMemoryUri(
+  userId: string,
+  momentId: string,
+): string | null {
+  const cached = momentMediaCache.get(`${userId}:${momentId}`);
+  return cached && cached.expiresAt > Date.now() ? cached.uri : null;
+}
+
+function rememberNativeMomentMedia(
+  cacheKey: string,
+  uri: string,
+  expiresAt: number,
+): void {
+  const existing = momentMediaCache.get(cacheKey);
+  if (existing) clearTimeout(existing.expiryTimer);
+  const expiryTimer = setTimeout(() => {
+    if (momentMediaCache.get(cacheKey)?.uri === uri) {
+      momentMediaCache.delete(cacheKey);
+    }
+  }, Math.max(0, expiresAt - Date.now()));
+  momentMediaCache.set(cacheKey, { uri, expiresAt, expiryTimer });
+}
+
+async function addAuthorizedMediaHeaders(moments: Moment[]): Promise<Moment[]> {
   if (!moments.some((moment) => moment.mediaUrl)) return moments;
+  const client = getSupabaseClient();
 
   const {
     data: { session },
@@ -204,11 +864,57 @@ export async function getMomentsForAuthor(
   if (!session?.access_token) {
     throw new Error("Sign in again to view Moment media.");
   }
-  const mediaHeaders = { Authorization: `Bearer ${session.access_token}` };
+  const apiKey = process.env.EXPO_PUBLIC_SUPABASE_ANON_KEY;
+  if (!apiKey) {
+    throw new Error("Supabase is not configured. Moments are unavailable.");
+  }
+  const mediaHeaders = {
+    Authorization: `Bearer ${session.access_token}`,
+    apikey: apiKey,
+  };
   return moments.map((moment) => ({
     ...moment,
     mediaHeaders: moment.mediaUrl ? mediaHeaders : null,
   }));
+}
+
+async function readMomentsCache(
+  userId: string,
+  key: string,
+): Promise<{ value: unknown; cachedAt: number } | null> {
+  const stored = await AsyncStorage.getItem(getMomentsCacheKey(userId, key));
+  if (stored === null) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(stored);
+  } catch (cause) {
+    throw new Error("Saved Moments cache could not be read.", { cause });
+  }
+  if (
+    !isRecord(parsed) ||
+    typeof parsed.cachedAt !== "number" ||
+    !Number.isFinite(parsed.cachedAt) ||
+    parsed.cachedAt < 0 ||
+    !("value" in parsed)
+  ) {
+    throw new Error("Saved Moments cache is invalid.");
+  }
+  return { value: parsed.value, cachedAt: parsed.cachedAt };
+}
+
+async function writeMomentsCache(
+  userId: string,
+  key: string,
+  value: unknown,
+): Promise<void> {
+  await AsyncStorage.setItem(
+    getMomentsCacheKey(userId, key),
+    JSON.stringify({ value, cachedAt: Date.now() }),
+  );
+}
+
+function getMomentsCacheKey(userId: string, key: string): string {
+  return `${MOMENTS_CACHE_KEY_PREFIX}${encodeURIComponent(userId)}:${key}`;
 }
 
 export async function searchMomentAudienceMembers(
@@ -450,7 +1156,12 @@ function normalizeAuthor(value: unknown): MomentAuthor {
     !Number.isInteger(value.momentCount) ||
     value.momentCount < 1 ||
     typeof value.latestMomentAt !== "string" ||
-    Number.isNaN(Date.parse(value.latestMomentAt))
+    Number.isNaN(Date.parse(value.latestMomentAt)) ||
+    !Array.isArray(value.viewedStatuses) ||
+    value.viewedStatuses.length !== value.momentCount ||
+    !value.viewedStatuses.every(
+      (viewed: unknown) => typeof viewed === "boolean",
+    )
   ) {
     throw new Error("A Moment author in the response was invalid.");
   }
@@ -461,6 +1172,7 @@ function normalizeAuthor(value: unknown): MomentAuthor {
     isOwn: value.isOwn,
     momentCount: value.momentCount,
     latestMomentAt: value.latestMomentAt,
+    viewedStatuses: value.viewedStatuses,
   };
 }
 
@@ -510,6 +1222,23 @@ function normalizeMoment(value: unknown): Moment {
     createdAt: value.createdAt,
     expiresAt: value.expiresAt,
     audience: value.audience === null ? null : normalizeAudience(value.audience),
+  };
+}
+
+function normalizeMomentViewer(value: unknown): MomentViewerRecord {
+  if (
+    !isRecord(value) ||
+    typeof value.displayName !== "string" ||
+    (value.avatarUrl !== null && typeof value.avatarUrl !== "string") ||
+    typeof value.viewedAt !== "string" ||
+    Number.isNaN(Date.parse(value.viewedAt))
+  ) {
+    throw new Error("A Moment viewer response was invalid.");
+  }
+  return {
+    displayName: value.displayName,
+    avatarUrl: value.avatarUrl,
+    viewedAt: value.viewedAt,
   };
 }
 

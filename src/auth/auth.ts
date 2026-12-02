@@ -17,10 +17,12 @@ function requireAuth() {
 export async function createEmailAccount(
   email: string,
   password: string,
+  birthday: string,
 ): Promise<EmailSignupResult> {
   const { data, error } = await requireAuth().signUp({
     email: email.trim(),
     password,
+    options: { data: { birthday } },
   });
   if (error) throw error;
   if (!data.session) return "confirmation-required";

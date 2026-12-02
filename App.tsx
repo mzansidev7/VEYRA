@@ -73,6 +73,7 @@ import { ProfilePhotoGallery } from "./src/components/ProfilePhotoGallery";
 import { getDatingProfile, saveDatingProfile } from "./src/data/datingProfile";
 import {
   getNextOnboardingStep,
+  isAdultBirthday,
   removeLocalDatingProfile,
   type LocalDatingProfile,
 } from "./src/data/localProfile";
@@ -254,7 +255,20 @@ function AppContent() {
     setSessionNotice("");
     setStage("loading");
     try {
-      const profile = await getDatingProfile(currentUser.id);
+      const loadedProfile = await getDatingProfile(currentUser.id);
+      const signupBirthday = currentUser.user_metadata?.birthday;
+      const profile =
+        !loadedProfile.profile.birthday &&
+        typeof signupBirthday === "string" &&
+        isAdultBirthday(signupBirthday)
+          ? {
+              ...loadedProfile,
+              profile: {
+                ...loadedProfile.profile,
+                birthday: signupBirthday,
+              },
+            }
+          : loadedProfile;
       if (
         attempt !== authLoadAttempt.current ||
         activeUserId.current !== currentUser.id
@@ -347,9 +361,15 @@ function AppContent() {
   }, [stage, user]);
 
   const handleEmail = useCallback(
-    async (email: string, password: string, mode: AuthFormMode) => {
+    async (
+      email: string,
+      password: string,
+      mode: AuthFormMode,
+      birthday: string | null,
+    ) => {
       if (mode === "sign-up") {
-        return createEmailAccount(email, password);
+        if (!birthday) throw new Error("Choose your birthday to sign up.");
+        return createEmailAccount(email, password, birthday);
       }
       await signInWithEmail(email, password);
     },
