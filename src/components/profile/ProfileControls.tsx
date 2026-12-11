@@ -1,5 +1,6 @@
-import { Image, Pressable, Text, View } from "react-native";
+import { Pressable, Text, View } from "react-native";
 import { ChevronRight, type LucideIcon } from "lucide-react-native";
+import VeyraImage from "../../reusables/VeyraImage";
 import type { SystemColors } from "../../systemColors";
 import type { ProfileStyles } from "./ProfileScreen";
 import { useProfilePhotoUrls } from "./useProfilePhotoUrls";
@@ -92,7 +93,7 @@ function PhotoTile({
       style={[styles.photoTile, featured && styles.featuredPhotoTile]}
     >
       {uri ? (
-        <Image source={{ uri }} resizeMode="cover" style={styles.photo} />
+        <VeyraImage source={{ uri }} resizeMode="cover" style={styles.photo} />
       ) : (
         <View style={styles.photoPlaceholder}>
           <View style={styles.addPhotoIcon}>

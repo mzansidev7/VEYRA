@@ -13,6 +13,7 @@ type MomentViewerRow = {
   display_name: string;
   avatar_path: string | null;
   viewed_at: string;
+  reaction: MomentReactionValue | null;
 };
 
 const PROFILE_PHOTO_URL_TTL_SECONDS = 300;
@@ -340,6 +341,7 @@ Deno.serve(async (request: Request) => {
             ? avatarUrls.get(row.avatar_path) ?? null
             : null,
           viewedAt: row.viewed_at,
+          reaction: row.reaction,
         })),
       },
       200,
@@ -884,7 +886,10 @@ function normalizeMomentViewerRows(value: unknown): MomentViewerRow[] {
       (entry.avatar_path !== null &&
         typeof entry.avatar_path !== "string") ||
       typeof entry.viewed_at !== "string" ||
-      Number.isNaN(Date.parse(entry.viewed_at))
+      Number.isNaN(Date.parse(entry.viewed_at)) ||
+      (entry.reaction !== undefined &&
+        entry.reaction !== null &&
+        !isMomentReactionValue(entry.reaction))
     ) {
       throw new Error("Invalid Moment viewer.");
     }
@@ -892,6 +897,7 @@ function normalizeMomentViewerRows(value: unknown): MomentViewerRow[] {
       display_name: entry.display_name,
       avatar_path: entry.avatar_path,
       viewed_at: entry.viewed_at,
+      reaction: isMomentReactionValue(entry.reaction) ? entry.reaction : null,
     };
   });
 }

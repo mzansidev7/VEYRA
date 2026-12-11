@@ -18,5 +18,8 @@ verify_jwt = false
 [functions.paystack-cancel-subscription]
 verify_jwt = false
 
+[functions.subscription-management]
+verify_jwt = true
+
 [auth.email]
 enable_confirmations = false

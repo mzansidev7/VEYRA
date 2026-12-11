@@ -1,6 +1,6 @@
 import {
-  Image,
   Modal,
+  PanResponder,
   Pressable,
   ScrollView,
   Switch,
@@ -9,7 +9,8 @@ import {
   View,
 } from "react-native";
 import VeyraLoader from "../../reusables/VeyraLoader";
-import { useEffect, useRef, useState } from "react";
+import VeyraImage from "../../reusables/VeyraImage";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { CameraView, useCameraPermissions } from "expo-camera";
 import { deleteLocalFile } from "../../lib/localFile";
@@ -515,7 +516,7 @@ export function ProfileDetailModal({
 
   const updatePrivacySetting = async (
     key: keyof PrivacySettings,
-    enabled: boolean,
+    enabled: boolean | number,
   ) => {
     if (!userId || privacySaving) return;
     const previousSettings = privacySettings;
@@ -786,8 +787,8 @@ export function ProfileDetailModal({
             {panel === "appearance" ? (
               <StatusPanel
                 icon={SlidersHorizontal}
-                title="Appearance follows your device"
-                body="VEYRA uses your system appearance and adapts this screen to light or dark mode automatically."
+                title="Dark appearance is enabled"
+                body="VEYRA is using dark mode by default while we test the app."
                 colors={colors}
                 styles={styles}
               />
@@ -1080,7 +1081,7 @@ function PrivacySettingsPanel({
   accountDeletionError: string;
   colors: SystemColors;
   styles: ProfileStyles;
-  onChange: (key: keyof PrivacySettings, enabled: boolean) => void;
+  onChange: (key: keyof PrivacySettings, enabled: boolean | number) => void;
   onVideoDiscoveryAvailabilityChange: (enabled: boolean) => void;
   onManageBlockedUsers: () => void;
   onManageHiddenProfiles: () => void;
@@ -1088,6 +1089,9 @@ function PrivacySettingsPanel({
   onCancelAccountDeletion: () => void;
   onConfirmAccountDeletion: () => void;
 }) {
+  const [openDistanceDocs, setOpenDistanceDocs] = useState<
+    "discovery" | "visibility" | null
+  >(null);
   const sections: {
     title: string;
     options: {
@@ -1212,53 +1216,145 @@ function PrivacySettingsPanel({
       {loading ? (
         <Text style={styles.privacyStatus}>Loading your privacy settings…</Text>
       ) : (
-        sections.map((section) => (
-          <View key={section.title}>
-            <Text style={styles.privacySectionTitle}>{section.title}</Text>
-            <View style={styles.privacyGroup}>
-              {section.options.map((option, index) => (
-                <View
-                  key={option.key}
-                  style={[
-                    styles.privacyRow,
-                    index === section.options.length - 1 &&
-                      styles.privacyRowLast,
-                  ]}
+        <>
+          <Text style={styles.privacySectionTitle}>Distance preferences</Text>
+          <View style={styles.privacyDistanceCard}>
+            <View style={styles.privacyCopy}>
+              <View style={styles.privacyDistanceTitleRow}>
+                <Text
+                  style={[styles.privacyTitle, styles.privacyDistanceTitle]}
                 >
-                  <View style={styles.privacyCopy}>
-                    <Text style={styles.privacyTitle}>{option.title}</Text>
-                    <Text style={styles.privacyDescription}>
-                      {option.description}
-                    </Text>
-                  </View>
-                  {option.key === savingKey ? (
-                    <VeyraLoader
-                      size={12}
-                      imageWidth={16}
-                      imageHeight={16}
-                      imageMarginBottom={0}
-                      loaderShown={false}
-                    />
-                  ) : (
-                    <Switch
-                      accessibilityLabel={option.title}
-                      disabled={
-                        (Boolean(error) && !hasData) || option.key === savingKey
-                      }
-                      onValueChange={(enabled) => onChange(option.key, enabled)}
-                      trackColor={{
-                        false: colors.border,
-                        true: PROFILE_ACCENT,
-                      }}
-                      thumbColor={colors.card}
-                      value={settings[option.key]}
-                    />
-                  )}
-                </View>
-              ))}
+                  My Discovery Distance
+                </Text>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="Docs for My Discovery Distance"
+                  accessibilityState={{
+                    expanded: openDistanceDocs === "discovery",
+                  }}
+                  onPress={() => setOpenDistanceDocs("discovery")}
+                  style={styles.privacyDocsButton}
+                >
+                  <Text style={styles.privacyDocsButtonText}>Docs</Text>
+                </Pressable>
+              </View>
+              <Text style={styles.privacyDescription}>
+                Choose how far away profiles can be in Daily 5 and Explore.
+              </Text>
             </View>
+            <DistanceSlider
+              value={settings.discoveryRadiusKm}
+              disabled={saving}
+              label="My Discovery Distance"
+              styles={styles}
+              onChange={(value) => onChange("discoveryRadiusKm", value)}
+            />
+            {savingKey === "discoveryRadiusKm" ? (
+              <VeyraLoader
+                size={12}
+                imageWidth={16}
+                imageHeight={16}
+                imageMarginBottom={0}
+                loaderShown={false}
+              />
+            ) : null}
           </View>
-        ))
+          <View style={styles.privacyDistanceCard}>
+            <View style={styles.privacyCopy}>
+              <View style={styles.privacyDistanceTitleRow}>
+                <Text
+                  style={[styles.privacyTitle, styles.privacyDistanceTitle]}
+                >
+                  My Profile Visibility Distance
+                </Text>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="Docs for My Profile Visibility Distance"
+                  accessibilityState={{
+                    expanded: openDistanceDocs === "visibility",
+                  }}
+                  onPress={() => setOpenDistanceDocs("visibility")}
+                  style={styles.privacyDocsButton}
+                >
+                  <Text style={styles.privacyDocsButtonText}>Docs</Text>
+                </Pressable>
+              </View>
+              <Text style={styles.privacyDescription}>
+                Choose how far away someone can be and still discover you.
+              </Text>
+            </View>
+            <DistanceSlider
+              value={settings.profileVisibilityRadiusKm}
+              disabled={saving}
+              label="My Profile Visibility Distance"
+              styles={styles}
+              onChange={(value) => onChange("profileVisibilityRadiusKm", value)}
+            />
+            {savingKey === "profileVisibilityRadiusKm" ? (
+              <VeyraLoader
+                size={12}
+                imageWidth={16}
+                imageHeight={16}
+                imageMarginBottom={0}
+                loaderShown={false}
+              />
+            ) : null}
+          </View>
+          {sections.map((section) => (
+            <View key={section.title}>
+              <Text style={styles.privacySectionTitle}>{section.title}</Text>
+              <View style={styles.privacyGroup}>
+                {section.options.map((option, index) => (
+                  <View
+                    key={option.key}
+                    style={[
+                      styles.privacyRow,
+                      index === section.options.length - 1 &&
+                        styles.privacyRowLast,
+                    ]}
+                  >
+                    <View style={styles.privacyCopy}>
+                      <Text style={styles.privacyTitle}>{option.title}</Text>
+                      <Text style={styles.privacyDescription}>
+                        {option.description}
+                      </Text>
+                    </View>
+                    {option.key === savingKey ? (
+                      <VeyraLoader
+                        size={12}
+                        imageWidth={16}
+                        imageHeight={16}
+                        imageMarginBottom={0}
+                        loaderShown={false}
+                      />
+                    ) : (
+                      <Switch
+                        accessibilityLabel={option.title}
+                        disabled={
+                          (Boolean(error) && !hasData) ||
+                          option.key === savingKey
+                        }
+                        onValueChange={(enabled) =>
+                          onChange(option.key, enabled)
+                        }
+                        trackColor={{
+                          false: colors.border,
+                          true: PROFILE_ACCENT,
+                        }}
+                        thumbColor={colors.card}
+                        value={
+                          typeof settings[option.key] === "boolean"
+                            ? (settings[option.key] as boolean)
+                            : false
+                        }
+                      />
+                    )}
+                  </View>
+                ))}
+              </View>
+            </View>
+          ))}
+        </>
       )}
       <Text style={styles.privacySectionTitle}>Video Discovery</Text>
       <View style={styles.privacyGroup}>
@@ -1363,6 +1459,108 @@ function PrivacySettingsPanel({
       {accountDeletionError ? (
         <Text style={styles.privacyError}>{accountDeletionError}</Text>
       ) : null}
+      <Modal
+        animationType="slide"
+        onRequestClose={() => setOpenDistanceDocs(null)}
+        presentationStyle="overFullScreen"
+        transparent
+        visible={openDistanceDocs !== null}
+      >
+        <View style={styles.privacyDocsModalRoot}>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Close distance documentation"
+            onPress={() => setOpenDistanceDocs(null)}
+            style={styles.privacyDocsModalBackdrop}
+          />
+          <View style={styles.privacyDocsSheet}>
+            <View style={styles.privacyDocsModalHeader}>
+              <View style={styles.privacyDocsIconBadge}>
+                <SlidersHorizontal
+                  color={PROFILE_ACCENT}
+                  size={20}
+                  strokeWidth={1.8}
+                />
+              </View>
+              <View style={styles.privacyDocsHeaderCopy}>
+                <Text style={styles.privacyDocsEyebrow}>
+                  DISTANCE PREFERENCES
+                </Text>
+                <Text style={styles.privacyDocsModalTitle}>
+                  {openDistanceDocs === "discovery"
+                    ? "My Discovery Distance"
+                    : "My Profile Visibility Distance"}
+                </Text>
+              </View>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Close distance documentation"
+                onPress={() => setOpenDistanceDocs(null)}
+                style={styles.privacyDocsCloseButton}
+              >
+                <X color={colors.textSecondary} size={20} />
+              </Pressable>
+            </View>
+            <ScrollView
+              style={styles.privacyDocsScroll}
+              contentContainerStyle={styles.privacyDocsModalContent}
+              showsVerticalScrollIndicator={false}
+            >
+              <View style={styles.privacyDocsLeadCard}>
+                <Text style={styles.privacyDocsLeadLabel}>
+                  {openDistanceDocs === "discovery"
+                    ? "WHO YOU CAN DISCOVER"
+                    : "WHO CAN DISCOVER YOU"}
+                </Text>
+                <Text style={styles.privacyDocsLeadText}>
+                  {openDistanceDocs === "discovery"
+                    ? "Choose how far away someone can be for their profile to appear to you in Daily 5 and Explore."
+                    : "Choose how far away someone can be and still see your profile in Daily 5 and Explore."}
+                </Text>
+              </View>
+              <View style={styles.privacyDocsSection}>
+                <Text style={styles.privacyDocsHeading}>
+                  Discovery works both ways
+                </Text>
+                <Text style={styles.privacyDocsText}>
+                  You’ll only be eligible to discover each other when both
+                  distance settings allow it. Other privacy and matching
+                  preferences still apply.
+                </Text>
+                {openDistanceDocs === "visibility" ? (
+                  <Text style={styles.privacyDocsText}>
+                    “Show my distance” is a separate setting and controls
+                    whether your approximate distance is displayed.
+                  </Text>
+                ) : null}
+              </View>
+              <View style={styles.privacyDocsRangeRow}>
+                <View style={styles.privacyDocsRangeCard}>
+                  <Text style={styles.privacyDocsRangeValue}>5–500 km</Text>
+                  <Text style={styles.privacyDocsRangeLabel}>
+                    Finite distance · 5 km steps
+                  </Text>
+                </View>
+                <View style={styles.privacyDocsRangeCard}>
+                  <Text style={styles.privacyDocsRangeValue}>Anywhere</Text>
+                  <Text style={styles.privacyDocsRangeLabel}>
+                    No limit for this setting
+                  </Text>
+                </View>
+              </View>
+              <Text style={styles.privacyDocsText}>
+                Anywhere removes only your distance limit. It does not override
+                the other person’s setting or other eligibility requirements.
+              </Text>
+              <View style={styles.privacyDocsSaveNote}>
+                <Text style={styles.privacyDocsSaveNoteText}>
+                  Changes save automatically when you release the slider.
+                </Text>
+              </View>
+            </ScrollView>
+          </View>
+        </View>
+      </Modal>
     </>
   );
 }
@@ -1694,6 +1892,134 @@ function NotificationToggle({
         thumbColor={colors.card}
         value={value}
       />
+    </View>
+  );
+}
+
+function DistanceSlider({
+  value,
+  disabled,
+  label,
+  styles,
+  onChange,
+}: {
+  value: number;
+  disabled: boolean;
+  label: string;
+  styles: ProfileStyles;
+  onChange: (value: number) => void;
+}) {
+  const [displayValue, setDisplayValue] = useState(value);
+  const trackWidthRef = useRef(0);
+  const currentValueRef = useRef(value);
+  const valueRef = useRef(value);
+  const onChangeRef = useRef(onChange);
+  const disabledRef = useRef(disabled);
+  valueRef.current = value;
+  onChangeRef.current = onChange;
+  disabledRef.current = disabled;
+
+  useEffect(() => {
+    currentValueRef.current = value;
+    setDisplayValue(value);
+  }, [value]);
+
+  const panResponder = useMemo(
+    () =>
+      PanResponder.create({
+        onStartShouldSetPanResponder: () => !disabledRef.current,
+        onMoveShouldSetPanResponder: () => !disabledRef.current,
+        onPanResponderGrant: (event) => {
+          updateValue(event.nativeEvent.locationX);
+        },
+        onPanResponderMove: (event) => {
+          updateValue(event.nativeEvent.locationX);
+        },
+        onPanResponderRelease: saveValue,
+        onPanResponderTerminate: saveValue,
+      }),
+    [],
+  );
+
+  function updateValue(locationX: number) {
+    const width = trackWidthRef.current;
+    if (width <= 20) return;
+
+    const position = Math.max(0, Math.min(1, (locationX - 10) / (width - 20)));
+    const step = Math.round(position * 100);
+    const nextValue = step === 100 ? 0 : 5 + step * 5;
+    currentValueRef.current = nextValue;
+    setDisplayValue(nextValue);
+  }
+
+  function saveValue() {
+    if (currentValueRef.current !== valueRef.current) {
+      onChangeRef.current(currentValueRef.current);
+    }
+  }
+
+  const sliderPosition = displayValue === 0 ? 100 : (displayValue - 5) / 5;
+  const displayText =
+    displayValue === 0 ? "Anywhere" : `Within ${displayValue} km`;
+
+  return (
+    <View>
+      <Text style={styles.privacyDistanceValue}>{displayText}</Text>
+      <View
+        {...panResponder.panHandlers}
+        accessibilityRole="adjustable"
+        accessibilityLabel={label}
+        accessibilityHint="Swipe to adjust the distance. Anywhere is the final setting."
+        accessibilityState={{ disabled }}
+        accessibilityValue={{
+          min: 5,
+          max: 500,
+          now: displayValue === 0 ? 500 : displayValue,
+          text: displayText,
+        }}
+        accessibilityActions={[
+          { name: "increment", label: "Increase distance" },
+          { name: "decrement", label: "Decrease distance" },
+        ]}
+        onAccessibilityAction={(event) => {
+          if (disabled) return;
+          const currentStep = displayValue === 0 ? 100 : (displayValue - 5) / 5;
+          const nextStep = Math.max(
+            0,
+            Math.min(
+              100,
+              currentStep +
+                (event.nativeEvent.actionName === "increment" ? 1 : -1),
+            ),
+          );
+          const nextValue = nextStep === 100 ? 0 : 5 + nextStep * 5;
+          if (nextValue !== displayValue) {
+            setDisplayValue(nextValue);
+            currentValueRef.current = nextValue;
+            onChange(nextValue);
+          }
+        }}
+        onLayout={(event) => {
+          trackWidthRef.current = event.nativeEvent.layout.width;
+        }}
+        style={styles.privacySliderTouchArea}
+      >
+        <View pointerEvents="none" style={styles.privacySliderTrack}>
+          <View
+            style={[styles.privacySliderFill, { width: `${sliderPosition}%` }]}
+          />
+          <View
+            style={[styles.privacySliderThumb, { left: `${sliderPosition}%` }]}
+          />
+        </View>
+      </View>
+      <View style={styles.privacySliderLabels}>
+        <Text style={styles.privacySliderLabel}>5 km</Text>
+        <View style={styles.privacySliderEndLabels}>
+          <Text style={styles.privacySliderLabel}>500 km</Text>
+          <Text style={styles.privacySliderLabel}>Anywhere</Text>
+        </View>
+      </View>
     </View>
   );
 }
@@ -2311,7 +2637,7 @@ function PhotoSelfieModal({
           </View>
 
           {selfieUri ? (
-            <Image
+            <VeyraImage
               accessibilityLabel="Selfie preview"
               resizeMode="cover"
               source={{ uri: selfieUri }}

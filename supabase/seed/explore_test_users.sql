@@ -250,8 +250,7 @@ begin
       'preferences', jsonb_build_object(
         'genders', jsonb_build_array('Women', 'Men', 'Non-binary people'),
         'minAge', 18,
-        'maxAge', 99,
-        'exploreRadiusKm', 200
+        'maxAge', 99
       )
     );
 
@@ -263,7 +262,6 @@ begin
       location_source,
       province,
       country,
-      explore_radius_km,
       updated_at
     )
     values (
@@ -274,7 +272,6 @@ begin
       'manual',
       v_province,
       'South Africa',
-      200,
       now()
     )
     on conflict (user_id) do update
@@ -285,18 +282,19 @@ begin
       location_source = excluded.location_source,
       province = excluded.province,
       country = excluded.country,
-      explore_radius_km = excluded.explore_radius_km,
       updated_at = now();
 
     insert into public.user_privacy_settings (
       user_id,
+      discovery_radius_km,
       discoverable,
       show_in_daily_five,
       show_in_explore
     )
-    values (v_user_id, true, true, true)
+    values (v_user_id, 200, true, true, true)
     on conflict (user_id) do update
     set
+      discovery_radius_km = excluded.discovery_radius_km,
       discoverable = true,
       show_in_daily_five = true,
       show_in_explore = true,

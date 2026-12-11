@@ -1,6 +1,11 @@
 import { supabaseClient } from "../lib/supabaseClient";
+import {
+  normalizeDailyFiveReplacementSummary,
+  type DailyFiveReplacementSummary,
+} from "./dailyFiveReplacementResponse";
+import { isValidDiscoveryRadiusKm } from "./discoveryRadius";
 
-export type DiscoveryAction = "like" | "superlike" | "pass";
+export type DiscoveryAction = "like" | "superlike" | "priority_like" | "pass";
 
 export type CompatibilityBreakdown = {
   version: number;
@@ -33,7 +38,7 @@ export type DiscoveryPerson = {
   compatibilityUnavailable: boolean;
   distanceKm: number | null;
   outOfRadius: boolean;
-  action?: "like" | "superlike";
+  action?: "like" | "superlike" | "priority_like";
 };
 
 export type LikeStatus = "pending" | "matched";
@@ -43,6 +48,7 @@ export type LikeRecord = {
   person: DiscoveryPerson;
   createdAt: string;
   status: LikeStatus;
+  priority?: boolean;
 };
 
 export type MatchRecord = {
@@ -61,9 +67,15 @@ export type ProfileVisitorRecord = {
 };
 
 export type LikesFeed = {
+  incomingAccess: boolean;
   incoming: LikeRecord[];
   sent: LikeRecord[];
   matches: MatchRecord[];
+};
+
+export type ProfileVisitorsFeed = {
+  visitors: ProfileVisitorRecord[];
+  hasOlderHistory: boolean;
 };
 
 export type DailyFiveFeed = {
@@ -74,13 +86,27 @@ export type DailyFiveFeed = {
   expiresAt: string;
 };
 
+export type DailyFiveReplacementResult = DailyFiveReplacementSummary & {
+  feed: DailyFiveFeed | null;
+};
+
 export type ExploreFeed = {
   profiles: DiscoveryPerson[];
-  remainingDecisions: number;
-  dailyLimit: number;
+  remainingDecisions: number | null;
+  dailyLimit: number | null;
+  unlimitedDecisions: boolean;
   outOfRadius: boolean;
+  emptyReason: ExploreEmptyReason | null;
+  hasBeyondRadius: boolean;
   resetAt: string;
 };
+
+export type ExploreEmptyReason =
+  | "location_unavailable"
+  | "outside_radius"
+  | "no_filter_matches"
+  | "decisions_exhausted"
+  | "new_profiles_unavailable";
 
 export async function getLikesFeed(): Promise<LikesFeed> {
   const { data, error } = await getSupabaseClient().functions.invoke<unknown>(
@@ -100,7 +126,7 @@ export async function getLikesFeed(): Promise<LikesFeed> {
   return normalizeLikesFeed(data);
 }
 
-export async function getProfileVisitors(): Promise<ProfileVisitorRecord[]> {
+export async function getProfileVisitors(): Promise<ProfileVisitorsFeed> {
   const { data, error } = await getSupabaseClient().functions.invoke<unknown>(
     "daily-discovery",
     {
@@ -115,10 +141,14 @@ export async function getProfileVisitors(): Promise<ProfileVisitorRecord[]> {
       `Could not load profile visitors: ${await getFunctionErrorMessage(error)}`,
     );
   }
-  if (!isRecord(data) || !Array.isArray(data.visitors)) {
+  if (
+    !isRecord(data) ||
+    !Array.isArray(data.visitors) ||
+    typeof data.has_older_history !== "boolean"
+  ) {
     throw new Error("The profile visitors response was invalid.");
   }
-  return data.visitors.map((entry) => {
+  const visitors = data.visitors.map((entry) => {
     if (
       !isRecord(entry) ||
       typeof entry.visitor_id !== "string" ||
@@ -142,6 +172,10 @@ export async function getProfileVisitors(): Promise<ProfileVisitorRecord[]> {
       hasActiveMatch: entry.active_match,
     };
   });
+  return {
+    visitors,
+    hasOlderHistory: data.has_older_history,
+  };
 }
 
 export async function respondToProfileVisitor(
@@ -265,10 +299,51 @@ export async function saveDailyFiveDecision(
   }
 }
 
+export async function replaceDailyFiveRecommendation(
+  recommendationId: string,
+  requestId: string,
+): Promise<DailyFiveReplacementResult> {
+  const { data, error } = await getSupabaseClient().functions.invoke<unknown>(
+    "daily-discovery",
+    {
+      body: {
+        operation: "replace-daily-five",
+        recommendationId,
+        requestId,
+      },
+    },
+  );
+  if (error) {
+    throw new Error(
+      `Could not replace this Daily 5 profile: ${await getFunctionErrorMessage(error)}`,
+    );
+  }
+  const summary = normalizeDailyFiveReplacementSummary(data, requestId);
+  if (!isRecord(data)) {
+    throw new Error("The Daily 5 replacement response was invalid.");
+  }
+  if (summary.feedStatus === "unavailable") {
+    if (data.feed !== null) {
+      throw new Error("The Daily 5 replacement response was invalid.");
+    }
+    return { ...summary, feed: null };
+  }
+  if (data.feed === null || summary.recoveryRequired) {
+    throw new Error("The Daily 5 replacement response was invalid.");
+  }
+  return { ...summary, feed: normalizeDailyFiveFeed(data.feed) };
+}
+
 export async function getExploreFeed(
   radiusKm: number,
   intention: string | null,
 ): Promise<ExploreFeed> {
+  if (!isValidDiscoveryRadiusKm(radiusKm)) {
+    throw new Error(
+      "Explore radius must be Anywhere or a 5 km increment between 5 and 500 km.",
+    );
+  }
+
   const { data, error } = await getSupabaseClient()
     .functions.invoke<unknown>("daily-discovery", {
       body: {
@@ -283,25 +358,76 @@ export async function getExploreFeed(
       `Could not load Explore: ${await getFunctionErrorMessage(error)}`,
     );
   }
+  if (!isRecord(data)) {
+    throw new Error(
+      "The Explore feed response was invalid (expected a JSON object).",
+    );
+  }
+  const unlimitedDecisions =
+    data.remaining_decisions === null && data.daily_limit === null;
+  const finiteDecisions =
+    typeof data.remaining_decisions === "number" &&
+    Number.isInteger(data.remaining_decisions) &&
+    data.remaining_decisions >= 0 &&
+    data.remaining_decisions <= 20 &&
+    data.daily_limit === 20;
+  const invalidFields: string[] = [];
+  if (!unlimitedDecisions && !finiteDecisions) {
+    invalidFields.push("remaining_decisions/daily_limit");
+  }
+  if (typeof data.out_of_radius !== "boolean") {
+    invalidFields.push("out_of_radius");
+  }
   if (
-    !isRecord(data) ||
-    !Number.isInteger(data.remaining_decisions) ||
-    typeof data.remaining_decisions !== "number" ||
-    data.remaining_decisions < 0 ||
-    data.remaining_decisions > 20 ||
-    data.daily_limit !== 20 ||
-    typeof data.out_of_radius !== "boolean" ||
     typeof data.reset_at !== "string" ||
     Number.isNaN(Date.parse(data.reset_at))
   ) {
-    throw new Error("The Explore feed response was invalid.");
+    invalidFields.push("reset_at");
+  }
+  if (!Array.isArray(data.profiles)) invalidFields.push("profiles");
+  if (invalidFields.length > 0) {
+    throw new Error(
+      `The Explore feed response was invalid: ${invalidFields.join(", ")}.`,
+    );
+  }
+  const response = data as Record<string, unknown> & {
+    profiles: unknown[];
+    remaining_decisions: number | null;
+    daily_limit: number | null;
+    out_of_radius: boolean;
+    reset_at: string;
+    empty_reason?: unknown;
+    has_beyond_radius?: unknown;
+  };
+  const emptyReason = response.empty_reason;
+  if (
+    emptyReason !== undefined &&
+    emptyReason !== null &&
+    !isExploreEmptyReason(emptyReason)
+  ) {
+    throw new Error("The Explore empty-state reason was invalid.");
+  }
+  if (
+    response.has_beyond_radius !== undefined &&
+    typeof response.has_beyond_radius !== "boolean"
+  ) {
+    throw new Error("The Explore radius availability was invalid.");
   }
   return {
-    profiles: normalizePeople(data.profiles, false, data.out_of_radius),
-    remainingDecisions: data.remaining_decisions,
-    dailyLimit: data.daily_limit,
-    outOfRadius: data.out_of_radius,
-    resetAt: data.reset_at,
+    profiles: response.out_of_radius
+      ? []
+      : normalizePeople(response.profiles, false, false),
+    remainingDecisions: response.remaining_decisions,
+    dailyLimit: response.daily_limit,
+    unlimitedDecisions,
+    outOfRadius: response.out_of_radius,
+    emptyReason: isExploreEmptyReason(emptyReason)
+      ? emptyReason
+      : response.out_of_radius
+        ? "outside_radius"
+        : null,
+    hasBeyondRadius: response.has_beyond_radius === true,
+    resetAt: response.reset_at,
   };
 }
 
@@ -310,7 +436,13 @@ export async function saveExploreDecision(
   action: DiscoveryAction,
   radiusKm: number,
   intention: string | null,
-): Promise<number> {
+): Promise<number | null> {
+  if (!isValidDiscoveryRadiusKm(radiusKm)) {
+    throw new Error(
+      "Explore radius must be Anywhere or a 5 km increment between 5 and 500 km.",
+    );
+  }
+
   const { data, error } = await getSupabaseClient().functions.invoke<unknown>(
     "daily-discovery",
     {
@@ -329,16 +461,20 @@ export async function saveExploreDecision(
       `Could not save your Explore decision: ${await getFunctionErrorMessage(error)}`,
     );
   }
+  if (!isRecord(data)) {
+    throw new Error("The Explore decision response was invalid.");
+  }
+  const remaining = data.remaining_decisions;
   if (
-    !isRecord(data) ||
-    !Number.isInteger(data.remaining_decisions) ||
-    typeof data.remaining_decisions !== "number" ||
-    data.remaining_decisions < 0 ||
-    data.remaining_decisions > 20
+    remaining !== null &&
+    (typeof remaining !== "number" ||
+      !Number.isInteger(remaining) ||
+      remaining < 0 ||
+      remaining > 20)
   ) {
     throw new Error("The Explore decision response was invalid.");
   }
-  return data.remaining_decisions;
+  return remaining;
 }
 
 function normalizeDailyFiveFeed(value: unknown): DailyFiveFeed {
@@ -367,6 +503,7 @@ function normalizeDailyFiveFeed(value: unknown): DailyFiveFeed {
 function normalizeLikesFeed(value: unknown): LikesFeed {
   if (
     !isRecord(value) ||
+    typeof value.incoming_access !== "boolean" ||
     !Array.isArray(value.incoming) ||
     !Array.isArray(value.sent) ||
     !Array.isArray(value.matches)
@@ -374,6 +511,7 @@ function normalizeLikesFeed(value: unknown): LikesFeed {
     throw new Error("The Likes response was invalid.");
   }
   return {
+    incomingAccess: value.incoming_access,
     incoming: value.incoming.map((entry) => normalizeLikeRecord(entry)),
     sent: value.sent.map((entry) => normalizeLikeRecord(entry)),
     matches: value.matches.map((entry) => normalizeMatchRecord(entry)),
@@ -385,6 +523,7 @@ function normalizeLikeRecord(value: unknown): LikeRecord {
     !isRecord(value) ||
     typeof value.like_id !== "string" ||
     (value.status !== "pending" && value.status !== "matched") ||
+    (value.priority !== undefined && typeof value.priority !== "boolean") ||
     typeof value.created_at !== "string" ||
     Number.isNaN(Date.parse(value.created_at))
   ) {
@@ -395,6 +534,7 @@ function normalizeLikeRecord(value: unknown): LikeRecord {
     person: normalizePeople([value], false)[0],
     createdAt: value.created_at,
     status: value.status,
+    priority: value.priority === true,
   };
 }
 
@@ -482,7 +622,8 @@ function normalizePeople(
     if (
       entry.action !== undefined &&
       entry.action !== "like" &&
-      entry.action !== "superlike"
+      entry.action !== "superlike" &&
+      entry.action !== "priority_like"
     ) {
       throw new Error("A saved Discovery action was invalid.");
     }
@@ -580,6 +721,16 @@ function isOptionalScore(value: unknown): value is number | null {
 
 function isStringArray(value: unknown): value is string[] {
   return Array.isArray(value) && value.every((item) => typeof item === "string");
+}
+
+function isExploreEmptyReason(value: unknown): value is ExploreEmptyReason {
+  return (
+    value === "location_unavailable" ||
+    value === "outside_radius" ||
+    value === "no_filter_matches" ||
+    value === "decisions_exhausted" ||
+    value === "new_profiles_unavailable"
+  );
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

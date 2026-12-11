@@ -8,7 +8,6 @@ import {
 import {
   Animated,
   Easing,
-  Image,
   KeyboardAvoidingView,
   Platform,
   Pressable,
@@ -27,6 +26,7 @@ import {
   Sparkles,
 } from "lucide-react-native";
 import VeyraLoader from "../../reusables/VeyraLoader";
+import VeyraImage from "../../reusables/VeyraImage";
 import type { LocalDatingProfile } from "../../data/localProfile";
 import {
   getChemistryFeed,
@@ -361,6 +361,7 @@ export function ChemistryScreen({
               imageWidth={40}
               imageHeight={40}
               imageMarginBottom={8}
+              loaderShown={false}
             />
           </View>
         ) : feed?.connections.length ? (
@@ -585,7 +586,7 @@ function Portrait({
       ]}
     >
       {image ? (
-        <Image source={{ uri: image }} style={styles.heroPortraitImage} />
+        <VeyraImage source={{ uri: image }} style={styles.heroPortraitImage} />
       ) : (
         <Text style={[styles.heroPortraitInitial, { color: colors.primary }]}>
           {name.slice(0, 1).toUpperCase()}
@@ -673,7 +674,10 @@ function ProgressMember({
       <View style={styles.progressMemberHeading}>
         <View style={[styles.progressAvatar, { backgroundColor: colors.surfaceSecondary }]}>
           {image ? (
-            <Image source={{ uri: image }} style={styles.progressAvatarImage} />
+            <VeyraImage
+              source={{ uri: image }}
+              style={styles.progressAvatarImage}
+            />
           ) : (
             <Text style={[styles.progressAvatarInitial, { color: colors.primary }]}>
               {name.slice(0, 1).toUpperCase()}
@@ -911,7 +915,7 @@ function ConnectionCard({
     >
       <View style={styles.avatarWrap}>
         {connection.person.image ? (
-          <Image
+          <VeyraImage
             source={{ uri: connection.person.image }}
             style={{ width: 76, height: 76, borderRadius: 38 }}
           />

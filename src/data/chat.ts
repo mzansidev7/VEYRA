@@ -4,7 +4,11 @@ import * as LegacyFileSystem from "expo-file-system/legacy";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import { Platform } from "react-native";
 import { readLocalFile } from "../lib/localFile";
-import { supabaseClient } from "../lib/supabaseClient";
+import {
+  supabaseAnonKey,
+  supabaseClient,
+  supabaseUrl,
+} from "../lib/supabaseClient";
 
 const CHAT_ATTACHMENTS_BUCKET = "chat-attachments";
 const CHAT_VIEW_ONCE_BUCKET = "chat-view-once";
@@ -979,11 +983,6 @@ export async function downloadViewOnceMedia(
   attachmentIndex = 0,
 ): Promise<string> {
   const client = getClient();
-  const supabaseUrl = process.env.EXPO_PUBLIC_SUPABASE_URL;
-  const anonKey = process.env.EXPO_PUBLIC_SUPABASE_ANON_KEY;
-  if (!supabaseUrl || !anonKey) {
-    throw new Error("Supabase is not configured. Protected media is unavailable.");
-  }
   const {
     data: { session },
     error: sessionError,
@@ -996,7 +995,7 @@ export async function downloadViewOnceMedia(
   const mediaUrl =
     `${supabaseUrl}/functions/v1/daily-discovery?message_id=${encodeURIComponent(messageId)}&attachment_index=${attachmentIndex}`;
   const requestHeaders = {
-    apikey: anonKey,
+    apikey: supabaseAnonKey,
     Authorization: `Bearer ${session.access_token}`,
   };
   let fileUri: string | null = null;

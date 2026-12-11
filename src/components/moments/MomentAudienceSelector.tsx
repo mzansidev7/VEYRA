@@ -1,6 +1,5 @@
 import { useEffect, useState } from "react";
 import {
-  ActivityIndicator,
   KeyboardAvoidingView,
   Platform,
   Pressable,
@@ -12,6 +11,7 @@ import {
 } from "react-native";
 import { Check, ChevronLeft, Search, X } from "lucide-react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
+import VeyraLoader from "../../reusables/VeyraLoader";
 import {
   searchMomentAudienceMembers,
   type MomentAudience,
@@ -250,11 +250,16 @@ export function MomentAudienceSelector({
               </Text>
             ) : null}
             {isSearching ? (
-              <ActivityIndicator
-                accessibilityLabel="Searching VEYRA members"
-                color={colors.primary}
-                style={styles.searchStatus}
-              />
+              <View style={styles.searchStatus}>
+                <VeyraLoader
+                  label="Searching VEYRA members"
+                  size={18}
+                  imageWidth={14}
+                  imageHeight={14}
+                  imageMarginBottom={0}
+                  loaderShown={false}
+                />
+              </View>
             ) : null}
             {!isSearching &&
             !searchError &&
@@ -324,7 +329,13 @@ export function MomentAudienceSelector({
           ]}
         >
           {isSaving ? (
-            <ActivityIndicator color={colors.textInverse} size="small" />
+            <VeyraLoader
+              size={18}
+              imageWidth={14}
+              imageHeight={14}
+              imageMarginBottom={0}
+              loaderShown={false}
+            />
           ) : (
             <Text style={styles.saveButtonText}>Save audience</Text>
           )}

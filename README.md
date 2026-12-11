@@ -9,24 +9,73 @@ iOS Apple sign-in.
 
 ```sh
 npm install
-npm start
+npm run start:local
 ```
 
-`npm start` explicitly opens the project in Expo Go. AsyncStorage and the
-onboarding photo picker are available there.
+`npm start` is a local-only alias for `npm run start:local`. Environment
+selection is mandatory; the app does not fall back to a hosted project.
 
-Run the development app in a browser with `npm run web`. Native-only features,
-such as Apple sign-in and camera capture, require a supported native device.
+### Supabase environments
+
+The app requires `VEYRA_ENVIRONMENT` to be `local`, `testing`, or `production`.
+It selects only that environment's `SUPABASE_<ENV>_URL` and
+`SUPABASE_<ENV>_ANON_KEY`, then validates the URL against the expected
+project. It rejects missing values, mismatched hosted project URLs, and
+service-role keys. The selected environment and project reference are
+available as safe diagnostics; the key is never included in diagnostics.
+
+`.env.example` contains placeholders only. Copy it to `.env.local` without
+replacing an existing file, set `VEYRA_ENVIRONMENT`, and fill only that
+environment's URL and public anon/publishable key. Leave the other
+environment placeholders unused. This example file does not configure EAS.
+Keep `.env.local` untracked. For local development, start the local Supabase
+stack with `npx supabase start`; use its local API URL and anon key only. Do
+not copy the service-role key or database password into the app. A physical
+device needs a private LAN address for the local API; an Android emulator can
+use `10.0.2.2`.
+
+Commands for Expo Go:
+
+```sh
+npm run start:local
+npm run start:testing
+npm run web:local
+npm run web:testing
+```
+
+Hosted testing requires the testing URL and public anon key in the local
+environment file. It is explicitly bound to the testing project reference;
+it cannot use the production URL.
+
+EAS profiles are explicit: `development` selects local, `preview` selects
+hosted testing, and `production` selects production. Configure these pairs
+separately in the Expo project's **EAS Dashboard → Environment variables**:
+
+- `development`: `SUPABASE_LOCAL_URL`, `SUPABASE_LOCAL_ANON_KEY`
+- `preview`: `SUPABASE_TESTING_URL`, `SUPABASE_TESTING_ANON_KEY`
+- `production`: `SUPABASE_PRODUCTION_URL`, `SUPABASE_PRODUCTION_ANON_KEY`
+
+The profile selects the correspondingly named EAS environment and sets
+`VEYRA_ENVIRONMENT`; the app then reads only that environment's pair. Keep
+each EAS environment limited to its matching pair. `.env.example` does not
+create or populate EAS variables. The development build's local URL must be
+reachable from the device running it. The preview build does not use
+production configuration.
+
+Production is not a default. It requires explicitly invoking the production
+EAS profile and providing its separately scoped EAS environment variables.
+Do not put production credentials in `.env.local` or share them with testing.
 
 ## Supabase Auth setup
 
 1. Create a Supabase project and enable email/password in **Authentication →
    Providers**.
-2. Copy the project URL and anon/publishable key to `.env` as
-   `EXPO_PUBLIC_SUPABASE_URL` and `EXPO_PUBLIC_SUPABASE_ANON_KEY`. These are
-   public client values; never put the service-role key in the app.
+2. Configure the selected environment's Supabase URL and public
+   anon/publishable key as described above. Never put the service-role key or
+   database password in the app.
 3. Configure Google and Apple providers in Supabase if you want to enable
-   social sign-in. Keep the platform OAuth client IDs in `.env`.
+   social sign-in. Store the platform OAuth client IDs in `.env.local` for
+   local development and in the matching EAS environment for builds.
 4. Configure your Supabase Auth site URL and redirect allowlist for the Expo
    AuthSession redirect URIs used by the app.
 
@@ -45,11 +94,10 @@ reject invalid or under-18 birthdays on dating-profile writes.
 ### Local development without email confirmation
 
 The local Supabase Auth configuration disables email confirmations for
-development. From the repository root, run `supabase start`, then set
-`EXPO_PUBLIC_SUPABASE_URL` and `EXPO_PUBLIC_SUPABASE_ANON_KEY` in `.env` to the
-local API URL and anon key printed by the CLI. Restart Expo after changing
-these values. New local email accounts can then sign in without confirming an
-email address. This setting applies only to the local Supabase stack; hosted
+development. Configure `SUPABASE_LOCAL_URL` and
+`SUPABASE_LOCAL_ANON_KEY` in `.env.local` with the local CLI API URL and anon
+key. New local email accounts can then sign in without confirming an email
+address. This setting applies only to the local Supabase stack; hosted
 projects keep their own Auth email-confirmation setting.
 
 If the app uses a hosted development project instead, open that project's
@@ -59,6 +107,39 @@ confirmation for production. Restart Expo after changing project settings.
 Accounts created before confirmation was disabled may still need to be
 confirmed or recreated for testing. The app does not bypass Supabase's
 confirmation requirement.
+
+### Staff MFA testing
+
+The staff app skips authenticator enrollment and challenge only for signed
+issuers on the loopback Supabase CLI stack or the explicitly allowlisted
+testing project `psciqgbthnidsdemkebc`. The database still checks active staff
+status and assigned permissions through `get_my_staff_access()`. Every other
+hosted issuer, including production, continues to require AAL2. This does not
+change Auth factors or member authentication. Use only disposable staff
+accounts in local or hosted testing.
+
+The hosted testing exception is in a forward migration,
+`20261208150000_hosted_test_staff_mfa_testing.sql`. Apply it only to the
+confirmed testing project; do not apply it to a production project.
+
+On a fresh local stack, the development sign-in screen also offers
+**Staff test signup (local only)** when the app is using a loopback Supabase
+URL. This creates the first active staff membership and assigns it the
+Super Admin role. The signed-in issuer is checked by the database RPC, and the
+bootstrap is permanently closed as soon as any staff membership exists. The
+button is hidden in production builds and when using a hosted Supabase URL.
+Apply `20261208140000_local_first_staff_admin_bootstrap.sql` locally before
+using this path; it does not create or alter Auth factors.
+
+To restore MFA for the hosted testing project, add a forward migration that
+removes its issuer from `staff_has_permission` and `staff_has_role`, then
+remove it from `src/components/staff/StaffSecurityGate.tsx`. To require MFA
+everywhere, also remove the loopback issuer exceptions. Keep the AAL2 checks
+and do not edit already-applied migrations.
+
+To remove the temporary staff signup path after testing, hide/remove its
+development UI and client handler, then add a forward migration that drops
+`public.bootstrap_first_local_staff_admin()`. Do not edit an applied migration.
 
 ## Onboarding and demo data
 
@@ -453,6 +534,20 @@ for members approved by a trusted verification source. Profiles can include opti
 interests, languages, work or study, lifestyle details, conversation prompts,
 relationship hopes, and a short voice introduction. Birthdays are kept private;
 only age is shown.
+
+Daily 5 profile replacements are authorized from server-side subscription
+entitlements: Free and Plus have 0 per Johannesburg calendar day, Premium has
+10, and Elite has 20. The replacement RPC serializes requests per user, records
+usage and the idempotency response in the same transaction, and uses
+`Africa/Johannesburg` for the usage period. Clients must not send a tier or
+allowance. If a replacement commits but reloading the feed or signing photos
+fails, the Edge Function still returns the committed result with
+`recovery_required: true`. The app retains the request ID and can retry; the
+server replays the saved result without charging another credit. Requests
+created before response snapshots were introduced are marked
+`legacy_recovered`; their first replay persists a current server-derived
+snapshot because their original per-request response was not stored.
+
 Explore is an optional secondary feed with mutual age and gender eligibility,
 city/GPS-based radius filtering, relationship-intention filtering, hidden and
 blocked profile exclusions, and a 20-decision daily limit. The limit resets at

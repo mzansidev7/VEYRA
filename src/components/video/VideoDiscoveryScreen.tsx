@@ -8,7 +8,6 @@ import {
   type ComponentType,
 } from "react";
 import {
-  Image,
   Modal,
   Platform,
   Pressable,
@@ -33,6 +32,7 @@ import {
   X,
 } from "lucide-react-native";
 import VeyraLoader from "../../reusables/VeyraLoader";
+import VeyraImage from "../../reusables/VeyraImage";
 import { blockUser } from "../../data/privacySettings";
 import {
   cancelVideoDiscoverySearch,
@@ -548,6 +548,7 @@ export function VideoDiscoveryScreen({
             imageWidth={40}
             imageHeight={40}
             imageMarginBottom={8}
+            loaderShown={false}
           />
           <Text style={styles.cardTitle}>Preparing your video call</Text>
           <Text style={styles.bodyText}>
@@ -636,6 +637,7 @@ export function VideoDiscoveryScreen({
                       imageWidth={40}
                       imageHeight={40}
                       imageMarginBottom={6}
+                      loaderShown={false}
                     />
                     <Text style={styles.cardTitle}>
                       Checking your availability
@@ -800,6 +802,7 @@ export function VideoDiscoveryScreen({
                   imageWidth={40}
                   imageHeight={40}
                   imageMarginBottom={6}
+                  loaderShown={false}
                 />
                 <Text style={styles.bodyText}>
                   Getting Video Discovery ready…
@@ -863,7 +866,7 @@ export function VideoDiscoveryScreen({
                 history.map((item) => (
                   <View key={item.sessionId} style={styles.historyRow}>
                     {item.participant.imageUrl ? (
-                      <Image
+                      <VeyraImage
                         source={{ uri: item.participant.imageUrl }}
                         style={styles.historyAvatar}
                       />
@@ -979,6 +982,7 @@ function SessionCard({
           imageWidth={40}
           imageHeight={40}
           imageMarginBottom={8}
+          loaderShown={false}
         />
         <Text style={styles.cardTitle}>Looking for someone compatible</Text>
         <Text style={styles.bodyText}>
@@ -1042,6 +1046,7 @@ function SessionCard({
           imageWidth={40}
           imageHeight={40}
           imageMarginBottom={8}
+          loaderShown={false}
         />
         <Text style={styles.cardTitle}>
           {status.state === "connected"
@@ -1177,7 +1182,10 @@ function ParticipantSummary({
   return (
     <View style={styles.participant}>
       {participant?.imageUrl ? (
-        <Image source={{ uri: participant.imageUrl }} style={styles.avatar} />
+        <VeyraImage
+          source={{ uri: participant.imageUrl }}
+          style={styles.avatar}
+        />
       ) : (
         <View style={[styles.avatar, styles.avatarFallback]}>
           <Text style={styles.avatarInitial}>
@@ -1324,22 +1332,30 @@ function SafetyModal({
           style={StyleSheet.absoluteFill}
         />
         <View style={styles.modalCard}>
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="Close"
-            disabled={busy}
-            onPress={() => setAction(null)}
-            style={styles.modalClose}
-          >
-            <X size={20} color={styles.cardTitle.color as string} />
-          </Pressable>
-          <Text style={styles.cardTitle}>
-            {action === "menu"
-              ? "Safety options"
-              : isReport
-                ? "Report this member"
-                : "Block this member?"}
-          </Text>
+          <View style={styles.modalHeader}>
+            <View style={styles.modalIcon}>
+              <ShieldCheck color={VIDEO_ACCENT} size={22} />
+            </View>
+            <View style={styles.modalHeaderCopy}>
+              <Text style={styles.modalEyebrow}>SAFETY TOOLS</Text>
+              <Text style={styles.cardTitle}>
+                {action === "menu"
+                  ? "Safety options"
+                  : isReport
+                    ? "Report this member"
+                    : "Block this member?"}
+              </Text>
+            </View>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Close safety options"
+              disabled={busy}
+              onPress={() => setAction(null)}
+              style={styles.modalClose}
+            >
+              <X size={18} color={styles.cardTitle.color as string} />
+            </Pressable>
+          </View>
           <Text style={styles.bodyText}>
             {action === "menu"
               ? "Choose an option. Your safety actions are private."
@@ -1371,7 +1387,10 @@ function SafetyModal({
                 accessibilityState={{ selected: reason === item.value }}
                 disabled={busy}
                 onPress={() => setReason(item.value)}
-                style={styles.reasonRow}
+                style={[
+                  styles.reasonRow,
+                  reason === item.value && styles.reasonRowSelected,
+                ]}
               >
                 <View
                   style={[
@@ -1426,21 +1445,38 @@ function GuidelinesModal({
     >
       <View style={styles.modalBackdrop}>
         <View style={styles.modalCard}>
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="Close video guidelines"
-            onPress={onClose}
-            style={styles.modalClose}
-          >
-            <X size={20} color={styles.cardTitle.color as string} />
-          </Pressable>
-          <Text style={styles.cardTitle}>A thoughtful first hello</Text>
-          <Text style={styles.bodyText}>
-            • Be kind and treat each other with respect.{"\n"}• Don’t share
-            personal, financial, or contact details until you’re comfortable.
-            {"\n"}• Either person can end a call at any time.{"\n"}• Use Report
-            or block if someone makes you feel unsafe.
-          </Text>
+          <View style={styles.modalHeader}>
+            <View style={styles.modalIcon}>
+              <Heart color={VIDEO_ACCENT} size={22} />
+            </View>
+            <View style={styles.modalHeaderCopy}>
+              <Text style={styles.modalEyebrow}>YOUR SAFETY MATTERS</Text>
+              <Text style={styles.cardTitle}>A thoughtful first hello</Text>
+            </View>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Close video guidelines"
+              onPress={onClose}
+              style={styles.modalClose}
+            >
+              <X size={18} color={styles.cardTitle.color as string} />
+            </Pressable>
+          </View>
+          <View style={styles.guidelinesList}>
+            {[
+              "Be kind and treat each other with respect.",
+              "Wait until you’re comfortable before sharing personal, financial, or contact details.",
+              "Either person can end a call at any time.",
+              "Use Report or Block if someone makes you feel unsafe.",
+            ].map((guideline, index) => (
+              <View key={guideline} style={styles.guidelineRow}>
+                <View style={styles.guidelineNumber}>
+                  <Text style={styles.guidelineNumberText}>{index + 1}</Text>
+                </View>
+                <Text style={styles.guidelineText}>{guideline}</Text>
+              </View>
+            ))}
+          </View>
           <PrimaryButton
             label="I understand"
             disabled={false}
@@ -1836,25 +1872,102 @@ function createStyles(colors: SystemColors) {
     },
     modalBackdrop: {
       flex: 1,
+      alignItems: "center",
       justifyContent: "center",
       padding: 22,
-      backgroundColor: "rgba(18, 12, 20, 0.6)",
+      backgroundColor: "rgba(18, 12, 20, 0.68)",
     },
     modalCard: {
+      width: "100%",
+      maxWidth: 440,
       gap: 13,
-      padding: 21,
-      borderRadius: 24,
+      padding: 22,
+      borderWidth: StyleSheet.hairlineWidth,
+      borderColor: colors.border,
+      borderRadius: 26,
       backgroundColor: colors.surface,
+      elevation: 14,
+      shadowColor: "#000000",
+      shadowOffset: { width: 0, height: 12 },
+      shadowOpacity: 0.22,
+      shadowRadius: 24,
     },
-    modalClose: {
-      alignSelf: "flex-end",
-      padding: 4,
-    },
-    reasonRow: {
-      minHeight: 36,
+    modalHeader: {
       flexDirection: "row",
       alignItems: "center",
       gap: 11,
+    },
+    modalIcon: {
+      width: 44,
+      height: 44,
+      alignItems: "center",
+      justifyContent: "center",
+      borderRadius: 15,
+      backgroundColor: colors.surfaceSecondary,
+    },
+    modalHeaderCopy: {
+      flex: 1,
+      gap: 4,
+    },
+    modalEyebrow: {
+      color: VIDEO_ACCENT,
+      fontSize: 9,
+      fontWeight: "800",
+      letterSpacing: 0.9,
+    },
+    modalClose: {
+      width: 36,
+      height: 36,
+      alignItems: "center",
+      justifyContent: "center",
+      borderRadius: 18,
+      backgroundColor: colors.surfaceSecondary,
+    },
+    guidelinesList: {
+      gap: 9,
+    },
+    guidelineRow: {
+      minHeight: 46,
+      flexDirection: "row",
+      alignItems: "center",
+      gap: 11,
+      padding: 10,
+      borderRadius: 14,
+      backgroundColor: colors.surfaceSecondary,
+    },
+    guidelineNumber: {
+      width: 26,
+      height: 26,
+      alignItems: "center",
+      justifyContent: "center",
+      borderRadius: 13,
+      backgroundColor: VIDEO_ACCENT,
+    },
+    guidelineNumberText: {
+      color: colors.background,
+      fontSize: 11,
+      fontWeight: "800",
+    },
+    guidelineText: {
+      flex: 1,
+      color: colors.text,
+      fontSize: 12,
+      lineHeight: 17,
+    },
+    reasonRow: {
+      minHeight: 44,
+      flexDirection: "row",
+      alignItems: "center",
+      gap: 11,
+      paddingHorizontal: 12,
+      borderWidth: StyleSheet.hairlineWidth,
+      borderColor: colors.border,
+      borderRadius: 13,
+      backgroundColor: colors.surfaceSecondary,
+    },
+    reasonRowSelected: {
+      borderColor: VIDEO_ACCENT,
+      backgroundColor: VIDEO_ACCENT + "18",
     },
     reasonText: {
       color: colors.text,

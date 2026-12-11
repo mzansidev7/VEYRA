@@ -1,4 +1,7 @@
+import AsyncStorage from "@react-native-async-storage/async-storage";
 import { supabaseClient } from "../lib/supabaseClient";
+
+const LAST_SEEN_RELEASE_KEY = "veyra_app_releases_last_seen:";
 
 export type AppReleaseMedia = {
   kind: "image" | "video";
@@ -77,4 +80,31 @@ export async function getAppReleases(): Promise<AppReleaseUpdate[]> {
     throw new Error("The release updates response was invalid.");
   }
   return data.map(parseRelease);
+}
+
+export async function getUnseenAppReleaseCount(
+  userId: string,
+  releases: AppReleaseUpdate[],
+): Promise<number> {
+  const lastSeenReleaseId = await AsyncStorage.getItem(
+    `${LAST_SEEN_RELEASE_KEY}${userId}`,
+  );
+  if (!lastSeenReleaseId) return releases.length;
+
+  const lastSeenIndex = releases.findIndex(
+    (release) => release.id === lastSeenReleaseId,
+  );
+  return lastSeenIndex < 0 ? releases.length : lastSeenIndex;
+}
+
+export async function markAppReleasesSeen(
+  userId: string,
+  releases: AppReleaseUpdate[],
+): Promise<void> {
+  const latestRelease = releases[0];
+  if (!latestRelease) return;
+  await AsyncStorage.setItem(
+    `${LAST_SEEN_RELEASE_KEY}${userId}`,
+    latestRelease.id,
+  );
 }

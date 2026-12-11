@@ -1,6 +1,5 @@
 import { createElement, useEffect, useState } from "react";
 import {
-  Image,
   Pressable,
   Platform,
   ScrollView,
@@ -10,6 +9,7 @@ import {
 } from "react-native";
 import Svg, { Circle } from "react-native-svg";
 import { Plus, Sparkles, UserRound } from "lucide-react-native";
+import VeyraImage from "../../reusables/VeyraImage";
 import type { SystemColors } from "../../systemColors";
 
 const MOMENTS_PLUM = "#38263D";
@@ -244,7 +244,7 @@ function MomentAvatar({
         ]}
       >
         {avatarUrl && !imageFailed ? (
-          <Image
+          <VeyraImage
             accessibilityLabel={`${displayName}'s profile picture`}
             source={{ uri: avatarUrl }}
             onError={() => setImageFailed(true)}
@@ -278,7 +278,7 @@ function StatusRing({
   const radius = center - 3;
   const circumference = 2 * Math.PI * radius;
   const segmentStep = circumference / count;
-  const gap = count > 1 ? Math.min(2.4, segmentStep * 0.25) : 0;
+  const gap = count > 1 ? Math.min(5, segmentStep * 0.4) : 0;
   const segmentLength = segmentStep - gap;
 
   return (
@@ -311,8 +311,11 @@ function StatusRing({
                   ? colors.brandViolet
                   : colors.brandMagenta,
               strokeWidth: 2.6,
-              strokeDasharray: `${segmentLength} ${circumference - segmentLength}`,
-              strokeDashoffset: -index * segmentStep,
+              strokeDasharray:
+                count === 1
+                  ? undefined
+                  : `${segmentLength} ${circumference - segmentLength}`,
+              strokeDashoffset: count === 1 ? undefined : -index * segmentStep,
               strokeLinecap: "round",
               transform: `rotate(-90 ${center} ${center})`,
             });
@@ -343,8 +346,12 @@ function StatusRing({
                 fill="none"
                 stroke={stroke}
                 strokeWidth={2.6}
-                strokeDasharray={`${segmentLength} ${circumference - segmentLength}`}
-                strokeDashoffset={-index * segmentStep}
+                strokeDasharray={
+                  count === 1
+                    ? undefined
+                    : `${segmentLength} ${circumference - segmentLength}`
+                }
+                strokeDashoffset={count === 1 ? undefined : -index * segmentStep}
                 strokeLinecap="round"
                 rotation={-90}
                 originX={center}

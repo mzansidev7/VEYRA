@@ -722,7 +722,7 @@ $$;
 
 revoke all on function public.claim_view_once_message(uuid, uuid, integer)
   from public, anon, authenticated;
-drop function public.claim_view_once_message(uuid, uuid);
+drop function if exists public.claim_view_once_message(uuid, uuid);
 create function public.claim_view_once_message(
   p_message_id uuid,
   p_actor_id uuid

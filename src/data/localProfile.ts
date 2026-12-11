@@ -43,7 +43,6 @@ export type LocalDatingProfile = {
     genders: string[];
     minAge: number;
     maxAge: number;
-    exploreRadiusKm: number;
   };
 };
 
@@ -100,7 +99,6 @@ export function createEmptyLocalProfile(): LocalDatingProfile {
       genders: [],
       minAge: 18,
       maxAge: 45,
-      exploreRadiusKm: 50,
     },
   };
 }
@@ -131,6 +129,8 @@ export function normalizeLocalDatingProfile(
     );
   }
   const { name: legacyName, ...storedProfile } = value.profile;
+  const preferences = { ...value.preferences };
+  delete preferences.exploreRadiusKm;
   return {
     ...value,
     location: {
@@ -160,10 +160,7 @@ export function normalizeLocalDatingProfile(
       relationshipVision: value.profile.relationshipVision ?? "",
       voiceIntroUri: value.profile.voiceIntroUri ?? "",
     },
-    preferences: {
-      ...value.preferences,
-      exploreRadiusKm: value.preferences.exploreRadiusKm ?? 50,
-    },
+    preferences,
   };
 }
 
@@ -241,7 +238,13 @@ function getProfileKey(userId: string): string {
   return `${PROFILE_KEY_PREFIX}${encodeURIComponent(userId)}`;
 }
 
-type StoredLocalDatingProfile = Omit<LocalDatingProfile, "profile"> & {
+type StoredLocalDatingProfile = Omit<
+  LocalDatingProfile,
+  "profile" | "preferences"
+> & {
+  preferences: LocalDatingProfile["preferences"] & {
+    exploreRadiusKm?: unknown;
+  };
   profile: Omit<
     LocalDatingProfile["profile"],
     | "interests"
@@ -290,6 +293,9 @@ function isStoredLocalDatingProfile(
   if (!value || typeof value !== "object") return false;
   const profile = value as Partial<LocalDatingProfile> & {
     profile?: Partial<LocalDatingProfile["profile"]> & { name?: string };
+    preferences?: Partial<LocalDatingProfile["preferences"]> & {
+      exploreRadiusKm?: unknown;
+    };
   };
   return (
     profile.version === 1 &&
@@ -329,8 +335,6 @@ function isStoredLocalDatingProfile(
     Array.isArray(profile.preferences?.genders) &&
     typeof profile.preferences?.minAge === "number" &&
     typeof profile.preferences?.maxAge === "number" &&
-    (profile.preferences.exploreRadiusKm === undefined ||
-      typeof profile.preferences.exploreRadiusKm === "number") &&
     (profile.location === undefined ||
       (typeof profile.location === "object" &&
         profile.location !== null &&

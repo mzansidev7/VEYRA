@@ -3,7 +3,7 @@ import AsyncStorage from "@react-native-async-storage/async-storage";
 import { Platform } from "react-native";
 import * as LegacyFileSystem from "expo-file-system/legacy";
 import { readLocalFile } from "../lib/localFile";
-import { supabaseClient } from "../lib/supabaseClient";
+import { supabaseAnonKey, supabaseClient } from "../lib/supabaseClient";
 
 const MOMENTS_BUCKET = "moments";
 const MOMENTS_CACHE_KEY_PREFIX = "veyra:moments-cache:v1:";
@@ -99,6 +99,7 @@ export type MomentViewerRecord = {
   displayName: string;
   avatarUrl: string | null;
   viewedAt: string;
+  reaction: MomentReactionValue | null;
 };
 
 export type LocalMomentAsset =
@@ -262,7 +263,7 @@ export async function getMomentsFeed(): Promise<MomentAuthor[]> {
 }
 
 export function subscribeToMomentChanges(
-  onChange: () => void,
+  onChange: (table?: string) => void,
   onError: (error: Error) => void,
 ): () => void {
   const client = getSupabaseClient();
@@ -270,7 +271,9 @@ export function subscribeToMomentChanges(
     .channel("moments:global", {
       config: { broadcast: { self: false }, private: false },
     })
-    .on("broadcast", { event: "moments_changed" }, onChange)
+    .on("broadcast", { event: "moments_changed" }, (message) => {
+      onChange(getMomentChangeTable(message));
+    })
     .subscribe((status, error) => {
       if (status === "SUBSCRIBED") {
         onChange();
@@ -864,13 +867,9 @@ async function addAuthorizedMediaHeaders(moments: Moment[]): Promise<Moment[]> {
   if (!session?.access_token) {
     throw new Error("Sign in again to view Moment media.");
   }
-  const apiKey = process.env.EXPO_PUBLIC_SUPABASE_ANON_KEY;
-  if (!apiKey) {
-    throw new Error("Supabase is not configured. Moments are unavailable.");
-  }
   const mediaHeaders = {
     Authorization: `Bearer ${session.access_token}`,
-    apikey: apiKey,
+    apikey: supabaseAnonKey,
   };
   return moments.map((moment) => ({
     ...moment,
@@ -1230,6 +1229,9 @@ function normalizeMomentViewer(value: unknown): MomentViewerRecord {
     !isRecord(value) ||
     typeof value.displayName !== "string" ||
     (value.avatarUrl !== null && typeof value.avatarUrl !== "string") ||
+    (value.reaction !== undefined &&
+      value.reaction !== null &&
+      !isMomentReactionValue(value.reaction)) ||
     typeof value.viewedAt !== "string" ||
     Number.isNaN(Date.parse(value.viewedAt))
   ) {
@@ -1239,6 +1241,7 @@ function normalizeMomentViewer(value: unknown): MomentViewerRecord {
     displayName: value.displayName,
     avatarUrl: value.avatarUrl,
     viewedAt: value.viewedAt,
+    reaction: isMomentReactionValue(value.reaction) ? value.reaction : null,
   };
 }
 
@@ -1346,6 +1349,13 @@ function isResponseLike(
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function getMomentChangeTable(message: unknown): string | undefined {
+  if (!isRecord(message) || !isRecord(message.payload)) return undefined;
+  return typeof message.payload.table === "string"
+    ? message.payload.table
+    : undefined;
 }
 
 function getErrorMessage(error: unknown): string {
