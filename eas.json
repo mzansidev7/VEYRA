@@ -10,7 +10,7 @@
       "distribution": "internal",
       "environment": "development",
       "env": {
-        "VEYRA_ENVIRONMENT": "local"
+        "VEYRA_ENVIRONMENT": "development"
       },
       "android": {
         "buildType": "apk"
@@ -18,9 +18,9 @@
     },
     "preview": {
       "distribution": "internal",
-      "environment": "preview",
+      "environment": "development",
       "env": {
-        "VEYRA_ENVIRONMENT": "testing"
+        "VEYRA_ENVIRONMENT": "development"
       },
       "android": {
         "buildType": "apk"

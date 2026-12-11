@@ -1,11 +1,16 @@
-export type SupabaseEnvironment = "local" | "testing" | "production";
+export type SupabaseEnvironment = "development" | "production";
 
 export type SupabaseEnvironmentConfig = {
   environment: SupabaseEnvironment;
-  projectRef: string | null;
+  projectRef: string;
   url: string;
   anonKey: string;
 };
+
+export function validateSupabaseBuildEnvironment(
+  environmentValue: string | undefined,
+  buildProfile: string | undefined,
+): void;
 
 export function resolveSupabaseEnvironment(
   environmentValue: string | undefined,

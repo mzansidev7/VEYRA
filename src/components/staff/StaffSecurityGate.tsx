@@ -17,7 +17,7 @@ import {
   recordMyStaffSecurityEvent,
 } from '../../data/staffSecurity'
 import { getMyStaffAccess } from '../../data/staffSystem'
-import { isMfaTestingIssuer } from '../../auth/staffMfaTesting'
+import { isStaffMfaOptional } from '../../auth/staffMfaPolicy'
 import { supabaseClient, supabaseEnvironment } from '../../lib/supabaseClient'
 import { STAFF_COLORS as COLORS, STAFF_LAYOUT } from './staffTheme'
 
@@ -54,7 +54,7 @@ export function StaffSecurityGate({
       if (sessionError) throw sessionError
       if (!session) throw new Error('Your staff session could not be verified.')
 
-      if (isMfaTestingIssuer(session.access_token, supabaseEnvironment)) {
+      if (isStaffMfaOptional(supabaseEnvironment)) {
         const { permissions } = await getMyStaffAccess()
         if (!permissions.includes('dashboard.view')) {
           throw new Error('Active staff access is required.')

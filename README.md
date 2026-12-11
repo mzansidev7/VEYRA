@@ -9,62 +9,52 @@ iOS Apple sign-in.
 
 ```sh
 npm install
-npm run start:local
+npm run start:development
 ```
 
-`npm start` is a local-only alias for `npm run start:local`. Environment
-selection is mandatory; the app does not fall back to a hosted project.
+`npm start` is an alias for `npm run start:development`. Environment selection
+is mandatory; the app does not fall back to another project.
 
 ### Supabase environments
 
-The app requires `VEYRA_ENVIRONMENT` to be `local`, `testing`, or `production`.
-It selects only that environment's `SUPABASE_<ENV>_URL` and
-`SUPABASE_<ENV>_ANON_KEY`, then validates the URL against the expected
-project. It rejects missing values, mismatched hosted project URLs, and
-service-role keys. The selected environment and project reference are
-available as safe diagnostics; the key is never included in diagnostics.
+The app supports exactly two `VEYRA_ENVIRONMENT` values: `development` and
+`production`. Development always selects the `psciqgbthnidsdemkebc` project;
+production always selects `moemphrlmafvmrmltrxd`. It reads only the selected
+environment's URL and public key, then validates the URL against that fixed
+project. Missing values, mismatched project URLs, and service-role keys are
+rejected. The selected environment and project reference are available as
+safe diagnostics; the key is never included in diagnostics.
 
 `.env.example` contains placeholders only. Copy it to `.env.local` without
-replacing an existing file, set `VEYRA_ENVIRONMENT`, and fill only that
-environment's URL and public anon/publishable key. Leave the other
-environment placeholders unused. This example file does not configure EAS.
-Keep `.env.local` untracked. For local development, start the local Supabase
-stack with `npx supabase start`; use its local API URL and anon key only. Do
-not copy the service-role key or database password into the app. A physical
-device needs a private LAN address for the local API; an Android emulator can
-use `10.0.2.2`.
+replacing an existing file, set `VEYRA_ENVIRONMENT=development`, and fill
+only the development URL and public anon/publishable key for local app work.
+Leave production placeholders unused. This example file does not configure
+EAS. Keep `.env.local` untracked and do not put production credentials in it.
+The app does not accept a local Supabase CLI URL as either environment; local
+Supabase stacks remain separate from app environment selection.
 
-Commands for Expo Go:
+Development commands for Expo Go:
 
 ```sh
-npm run start:local
-npm run start:testing
-npm run web:local
-npm run web:testing
+npm run start:development
+npm run web:development
 ```
 
-Hosted testing requires the testing URL and public anon key in the local
-environment file. It is explicitly bound to the testing project reference;
-it cannot use the production URL.
+EAS profiles are explicit: `development` and `preview` both select the
+development environment; `production` selects production. Configure these
+pairs in the Expo project's **EAS Dashboard → Environment variables**:
 
-EAS profiles are explicit: `development` selects local, `preview` selects
-hosted testing, and `production` selects production. Configure these pairs
-separately in the Expo project's **EAS Dashboard → Environment variables**:
-
-- `development`: `SUPABASE_LOCAL_URL`, `SUPABASE_LOCAL_ANON_KEY`
-- `preview`: `SUPABASE_TESTING_URL`, `SUPABASE_TESTING_ANON_KEY`
+- `development`: `SUPABASE_DEVELOPMENT_URL`, `SUPABASE_DEVELOPMENT_ANON_KEY`
 - `production`: `SUPABASE_PRODUCTION_URL`, `SUPABASE_PRODUCTION_ANON_KEY`
 
-The profile selects the correspondingly named EAS environment and sets
-`VEYRA_ENVIRONMENT`; the app then reads only that environment's pair. Keep
-each EAS environment limited to its matching pair. `.env.example` does not
-create or populate EAS variables. The development build's local URL must be
-reachable from the device running it. The preview build does not use
-production configuration.
+Both non-production profiles use the EAS `development` environment. The
+profile sets `VEYRA_ENVIRONMENT`, and the app reads only that environment's
+pair. Keep each EAS environment limited to its matching pair.
+`.env.example` does not create or populate EAS variables.
 
-Production is not a default. It requires explicitly invoking the production
-EAS profile and providing its separately scoped EAS environment variables.
-Do not put production credentials in `.env.local` or share them with testing.
+Production is not a default. The app config rejects production selection
+outside the production EAS build profile and rejects any EAS profile whose
+environment selection does not match its mapping.
 
 ## Supabase Auth setup
 
@@ -74,8 +64,9 @@ Do not put production credentials in `.env.local` or share them with testing.
    anon/publishable key as described above. Never put the service-role key or
    database password in the app.
 3. Configure Google and Apple providers in Supabase if you want to enable
-   social sign-in. Store the platform OAuth client IDs in `.env.local` for
-   local development and in the matching EAS environment for builds.
+   social sign-in. Store development platform OAuth client IDs in
+   `.env.local` for local app work and in the matching EAS environment for
+   development builds.
 4. Configure your Supabase Auth site URL and redirect allowlist for the Expo
    AuthSession redirect URIs used by the app.
 
@@ -91,55 +82,46 @@ pass the same birthday check during onboarding before accessing discovery.
 Apply `supabase/migrations/20261123160000_adult_only_platform.sql` to
 reject invalid or under-18 birthdays on dating-profile writes.
 
-### Local development without email confirmation
+### Development sign-up without email confirmation
 
-The local Supabase Auth configuration disables email confirmations for
-development. Configure `SUPABASE_LOCAL_URL` and
-`SUPABASE_LOCAL_ANON_KEY` in `.env.local` with the local CLI API URL and anon
-key. New local email accounts can then sign in without confirming an email
-address. This setting applies only to the local Supabase stack; hosted
-projects keep their own Auth email-confirmation setting.
-
-If the app uses a hosted development project instead, open that project's
-Supabase Dashboard and disable **Confirm email** under **Authentication →
-Providers → Email**. This changes only the selected project; do not disable
-confirmation for production. Restart Expo after changing project settings.
-Accounts created before confirmation was disabled may still need to be
-confirmed or recreated for testing. The app does not bypass Supabase's
-confirmation requirement.
+To allow development accounts to sign in without confirming email, open the
+development project's Supabase Dashboard and disable **Confirm email** under
+**Authentication → Providers → Email**. This changes only the development
+project; do not disable confirmation for production. Restart Expo after
+changing project settings. Accounts created before confirmation was disabled
+may still need to be confirmed or recreated. The app does not bypass
+Supabase's confirmation requirement.
 
 ### Staff MFA testing
 
-The staff app skips authenticator enrollment and challenge only for signed
-issuers on the loopback Supabase CLI stack or the explicitly allowlisted
-testing project `psciqgbthnidsdemkebc`. The database still checks active staff
-status and assigned permissions through `get_my_staff_access()`. Every other
-hosted issuer, including production, continues to require AAL2. This does not
-change Auth factors or member authentication. Use only disposable staff
-accounts in local or hosted testing.
+The staff app skips authenticator enrollment and challenge only when its
+validated Supabase environment is `development`; this policy does not inspect
+the JWT issuer. Before staff access is granted, the app still requires a valid
+session and `get_my_staff_access()` permission checks. Production continues to
+require a verified authenticator and AAL2. This does not change Auth factors or
+member authentication. Use only disposable staff accounts in development.
 
-The hosted testing exception is in a forward migration,
-`20261208150000_hosted_test_staff_mfa_testing.sql`. Apply it only to the
-confirmed testing project; do not apply it to a production project.
+The database's development AAL1 exception is in a forward migration,
+`20261208150000_hosted_test_staff_mfa_testing.sql`. It belongs only on the
+development project; do not apply it to production. Its existing server-side
+loopback clauses are unchanged; the app's MFA policy does not depend on them.
 
-On a fresh local stack, the development sign-in screen also offers
-**Staff test signup (local only)** when the app is using a loopback Supabase
-URL. This creates the first active staff membership and assigns it the
-Super Admin role. The signed-in issuer is checked by the database RPC, and the
-bootstrap is permanently closed as soon as any staff membership exists. The
-button is hidden in production builds and when using a hosted Supabase URL.
-Apply `20261208140000_local_first_staff_admin_bootstrap.sql` locally before
-using this path; it does not create or alter Auth factors.
+The **Staff test signup (local only)** UI is disabled because the app now
+supports only hosted development and production projects. The related
+first-staff bootstrap remains a local-Supabase-only database path and must not
+be used against either hosted project. No migration or database configuration
+is changed by the environment selection.
 
-To restore MFA for the hosted testing project, add a forward migration that
-removes its issuer from `staff_has_permission` and `staff_has_role`, then
-remove it from `src/components/staff/StaffSecurityGate.tsx`. To require MFA
-everywhere, also remove the loopback issuer exceptions. Keep the AAL2 checks
-and do not edit already-applied migrations.
+To restore MFA for the development project, add a forward migration that
+removes its development issuer exception from `staff_has_permission` and
+`staff_has_role`, then make the development policy in
+`src/auth/staffMfaPolicy.js` require MFA. To require MFA everywhere, also
+remove the loopback issuer clauses from the server-side policy. Keep the AAL2
+checks and do not edit already-applied migrations.
 
-To remove the temporary staff signup path after testing, hide/remove its
-development UI and client handler, then add a forward migration that drops
-`public.bootstrap_first_local_staff_admin()`. Do not edit an applied migration.
+If removing the local-only staff signup handler entirely, add a forward
+migration that drops `public.bootstrap_first_local_staff_admin()`. Do not edit
+an applied migration.
 
 ## Onboarding and demo data
 

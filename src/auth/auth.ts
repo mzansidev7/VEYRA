@@ -2,15 +2,13 @@ import type { User } from "@supabase/supabase-js";
 import {
   supabaseAuth,
   supabaseClient,
-  supabaseEnvironment,
 } from "../lib/supabaseClient";
 
 export type AuthUser = User;
 export type AuthFormMode = "sign-in" | "sign-up";
 export type EmailSignupResult = "confirmation-required" | void;
 
-export const localStaffSignupEnabled =
-  __DEV__ && supabaseEnvironment === "local";
+export const localStaffSignupEnabled = false;
 
 function requireAuth() {
   if (!supabaseAuth) {

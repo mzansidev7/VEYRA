@@ -1,7 +1,15 @@
 import type { ConfigContext, ExpoConfig } from "expo/config";
-import { resolveSupabaseEnvironment } from "./src/lib/supabaseEnvironment";
+import {
+  resolveSupabaseEnvironment,
+  validateSupabaseBuildEnvironment,
+} from "./src/lib/supabaseEnvironment";
 
 export default ({ config }: ConfigContext): ExpoConfig => {
+  validateSupabaseBuildEnvironment(
+    process.env.VEYRA_ENVIRONMENT,
+    process.env.EAS_BUILD_PROFILE,
+  );
+
   const supabase = resolveSupabaseEnvironment(
     process.env.VEYRA_ENVIRONMENT,
     process.env,
