@@ -1,22 +1,48 @@
 const PROJECT_REFS = {
-  testing: "psciqgbthnidsdemkebc",
+  development: "psciqgbthnidsdemkebc",
   production: "moemphrlmafvmrmltrxd",
 };
 
 const ENVIRONMENT_VARIABLE_PREFIXES = {
-  local: "SUPABASE_LOCAL",
-  testing: "SUPABASE_TESTING",
+  development: "SUPABASE_DEVELOPMENT",
   production: "SUPABASE_PRODUCTION",
 };
 
+const EAS_PROFILE_ENVIRONMENTS = {
+  development: "development",
+  preview: "development",
+  production: "production",
+};
+
+export function validateSupabaseBuildEnvironment(
+  environmentValue,
+  buildProfile,
+) {
+  const expectedEnvironment = buildProfile
+    ? EAS_PROFILE_ENVIRONMENTS[buildProfile]
+    : undefined;
+  if (
+    buildProfile &&
+    (!expectedEnvironment || environmentValue !== expectedEnvironment)
+  ) {
+    throw new Error(
+      `EAS build profile "${buildProfile}" must use VEYRA_ENVIRONMENT="${expectedEnvironment ?? "a supported environment"}".`,
+    );
+  }
+  if (environmentValue === "production" && buildProfile !== "production") {
+    throw new Error(
+      'VEYRA_ENVIRONMENT="production" is only allowed for the production EAS build profile.',
+    );
+  }
+}
+
 export function resolveSupabaseEnvironment(environmentValue, variables) {
   if (
-    environmentValue !== "local" &&
-    environmentValue !== "testing" &&
+    environmentValue !== "development" &&
     environmentValue !== "production"
   ) {
     throw new Error(
-      "Set VEYRA_ENVIRONMENT explicitly to local, testing, or production.",
+      "Set VEYRA_ENVIRONMENT explicitly to development or production.",
     );
   }
 
@@ -34,8 +60,7 @@ export function validateSupabaseEnvironment(
   anonKeyValue,
 ) {
   if (
-    environmentValue !== "local" &&
-    environmentValue !== "testing" &&
+    environmentValue !== "development" &&
     environmentValue !== "production"
   ) {
     throw new Error(
@@ -60,8 +85,7 @@ export function validateSupabaseEnvironment(
 
   return {
     environment: environmentValue,
-    projectRef:
-      environmentValue === "local" ? null : PROJECT_REFS[environmentValue],
+    projectRef: PROJECT_REFS[environmentValue],
     url,
     anonKey,
   };
@@ -87,15 +111,6 @@ function validateUrl(environment, value) {
     );
   }
 
-  if (environment === "local") {
-    if (url.protocol !== "http:" || !isPrivateLocalHost(url.hostname)) {
-      throw new Error(
-        "Local Supabase must use an HTTP loopback or private-network URL. Hosted URLs are not allowed in the local environment.",
-      );
-    }
-    return url.origin;
-  }
-
   const projectRef = PROJECT_REFS[environment];
   if (
     url.protocol !== "https:" ||
@@ -106,110 +121,6 @@ function validateUrl(environment, value) {
     );
   }
   return url.origin;
-}
-
-function isPrivateLocalHost(hostname) {
-  const host = hostname.replace(/^\[|\]$/g, "").toLowerCase();
-  return (
-    host === "localhost" ||
-    host.endsWith(".localhost") ||
-    isPrivateIPv4(host) ||
-    isPrivateIPv6(host)
-  );
-}
-
-function isPrivateIPv4(host) {
-  const octets = parseIPv4(host);
-  if (!octets) return false;
-
-  const [first, second] = octets;
-  return (
-    first === 10 ||
-    first === 127 ||
-    (first === 172 && second >= 16 && second <= 31) ||
-    (first === 192 && second === 168) ||
-    (first === 169 && second === 254)
-  );
-}
-
-function parseIPv4(address) {
-  const parts = address.split(".");
-  if (
-    parts.length !== 4 ||
-    parts.some((part) => !/^\d{1,3}$/.test(part) || Number(part) > 255)
-  ) {
-    return null;
-  }
-  return parts.map(Number);
-}
-
-function isPrivateIPv6(host) {
-  const groups = parseIPv6(host);
-  if (!groups) return false;
-
-  if (groups.slice(0, 7).every((group) => group === 0) && groups[7] === 1) {
-    return true;
-  }
-
-  const firstGroup = groups[0];
-  if (
-    (firstGroup >= 0xfc00 && firstGroup <= 0xfdff) ||
-    (firstGroup >= 0xfe80 && firstGroup <= 0xfebf)
-  ) {
-    return true;
-  }
-
-  const isIPv4Mapped =
-    groups.slice(0, 5).every((group) => group === 0) && groups[5] === 0xffff;
-  if (!isIPv4Mapped) return false;
-
-  const mappedIPv4 = [
-    groups[6] >> 8,
-    groups[6] & 0xff,
-    groups[7] >> 8,
-    groups[7] & 0xff,
-  ];
-  return isPrivateIPv4(mappedIPv4.join("."));
-}
-
-function parseIPv6(address) {
-  if (address.includes("%") || address.includes(":::")) return null;
-
-  let normalized = address;
-  const ipv4Suffix = /(?:^|:)(\d{1,3}(?:\.\d{1,3}){3})$/.exec(normalized);
-  if (ipv4Suffix) {
-    const octets = parseIPv4(ipv4Suffix[1]);
-    if (!octets) return null;
-    const high = ((octets[0] << 8) | octets[1]).toString(16);
-    const low = ((octets[2] << 8) | octets[3]).toString(16);
-    normalized =
-      normalized.slice(0, -ipv4Suffix[1].length) + `${high}:${low}`;
-  }
-
-  const compression = normalized.indexOf("::");
-  if (
-    compression !== -1 &&
-    normalized.indexOf("::", compression + 2) !== -1
-  ) {
-    return null;
-  }
-
-  let groups;
-  if (compression === -1) {
-    groups = normalized.split(":");
-    if (groups.length !== 8) return null;
-  } else {
-    const left = normalized.slice(0, compression).split(":").filter(Boolean);
-    const right = normalized.slice(compression + 2).split(":").filter(Boolean);
-    const zeroCount = 8 - left.length - right.length;
-    if (zeroCount < 1) return null;
-    groups = [...left, ...Array(zeroCount).fill("0"), ...right];
-  }
-
-  if (groups.length !== 8 || groups.some((group) => !/^[\da-f]{1,4}$/.test(group))) {
-    return null;
-  }
-  return groups.map((group) => Number.parseInt(group, 16));
 }
 
 function validatePublicKey(value, prefix) {

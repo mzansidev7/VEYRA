@@ -13,7 +13,7 @@ const configuredSupabase = Constants.expoConfig?.extra?.veyraSupabase as
 
 if (!configuredSupabase) {
   throw new Error(
-    "VEYRA Supabase configuration is missing. Start or build the app with an explicit local, testing, or production environment.",
+    "VEYRA Supabase configuration is missing. Start or build the app with an explicit development or production environment.",
   );
 }
 
