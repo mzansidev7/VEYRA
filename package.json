@@ -81,7 +81,8 @@
     "build:android:preview": "VEYRA_ENVIRONMENT=development eas build --platform android --profile preview",
     "build:ios:preview": "VEYRA_ENVIRONMENT=development eas build --platform ios --profile preview",
     "build:all:preview": "VEYRA_ENVIRONMENT=development eas build --platform all --profile preview",
-    "deploy:functions": "supabase functions deploy"
+    "deploy:functions": "supabase functions deploy",
+    "validate:migrations": "node scripts/validateMigrations.mjs"
   },
   "private": true
 }
