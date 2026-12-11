@@ -23,7 +23,7 @@ export async function getDatingProfile(
   const { data, error } = await client
     .from("dating_profiles")
     .select(
-      "profile, latitude, longitude, location_source, province, country, explore_radius_km",
+      "profile, latitude, longitude, location_source, province, country",
     )
     .eq("user_id", userId)
     .maybeSingle();
@@ -61,7 +61,7 @@ export async function saveDatingProfile(
   const { data: previousData, error: previousError } = await client
     .from("dating_profiles")
     .select(
-      "profile, latitude, longitude, location_source, province, country, explore_radius_km",
+      "profile, latitude, longitude, location_source, province, country",
     )
     .eq("user_id", userId)
     .maybeSingle();
@@ -136,17 +136,13 @@ export async function saveDatingProfile(
         user_id: userId,
         profile: {
           ...profileDocument,
-          preferences: {
-            ...preferences,
-            exploreRadiusKm: preferences.exploreRadiusKm,
-          },
+          preferences,
         },
         latitude: location.latitude,
         longitude: location.longitude,
         location_source: location.source,
         province: savedProfile.profile.province,
         country: savedProfile.profile.country,
-        explore_radius_km: preferences.exploreRadiusKm,
         updated_at: new Date().toISOString(),
       },
       { onConflict: "user_id" },
@@ -210,7 +206,6 @@ function normalizeDatabaseProfile(data: {
   location_source: string;
   province: string;
   country: string;
-  explore_radius_km: number;
 }): LocalDatingProfile {
   if (!data.profile || typeof data.profile !== "object") {
     return normalizeLocalDatingProfile(data.profile);
@@ -238,7 +233,6 @@ function normalizeDatabaseProfile(data: {
     },
     preferences: {
       ...preferences,
-      exploreRadiusKm: data.explore_radius_km ?? 50,
     },
   });
 }

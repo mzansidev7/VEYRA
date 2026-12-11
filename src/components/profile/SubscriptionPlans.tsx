@@ -1,30 +1,33 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  ActivityIndicator,
   Modal,
   Pressable,
   ScrollView,
   StyleSheet,
   Text,
+  TextInput,
   View,
 } from "react-native";
 import * as WebBrowser from "expo-web-browser";
 import { Check, ChevronLeft, Crown, Sparkles, X } from "lucide-react-native";
 import { brandColors, type SystemColors } from "../../systemColors";
 import {
-  getMySubscriptionEntitlements,
   getSubscriptionPlans,
-  type SubscriptionEntitlements,
   type SubscriptionPlan,
 } from "../../data/subscriptionPlans";
+import { useSubscriptionEntitlements } from "../../data/SubscriptionEntitlementsProvider";
+import {
+  getMyRedeemedMembershipHistory,
+  redeemSubscriptionCode,
+  type RedeemedMembershipHistoryItem,
+} from "../../data/subscriptionRedeemCodes";
 import {
   getSubscriptionCheckoutStatus,
   initializeSubscriptionCheckout,
   scheduleSubscriptionCancellation,
   type SubscriptionCheckout,
 } from "../../data/subscriptionPayments";
-import { ProfileMenuItem } from "./ProfileControls";
-import type { ProfileStyles } from "./ProfileScreen";
+import VeyraLoader from "../../reusables/VeyraLoader";
 
 const PROFILE_ACCENT = brandColors.accent;
 const CHECKOUT_RETURN_URL = "veyra://subscription-return";
@@ -42,12 +45,13 @@ const PLAN_DETAILS: Record<SubscriptionPlan["tier"], PlanDetails> = {
     features: [
       "Create and customise your profile with photos and a voice intro",
       "Complete Dating DNA and set dating preferences",
-      "Daily 5 recommendations and limited Explore likes",
+      "Daily 5 recommendations and basic Explore access",
       "Receive likes, view matches and message your matches",
       "Identity verification and a verified profile badge",
-      "Basic Chemistry insights and Video Discovery with fair-use limits",
+      "Basic Chemistry insights and Video Discovery access (daily allowance pending approval)",
       "Online status, chat attachments and read receipts",
-      "Profile visitors, with a proposed 30-day history",
+      "Profile visitors, with a 30-day history",
+      "Browse profiles incognito",
       "Block and report users; manage privacy and visibility",
     ],
   },
@@ -60,20 +64,20 @@ const PLAN_DETAILS: Record<SubscriptionPlan["tier"], PlanDetails> = {
       "Rewind your last pass",
       "Advanced discovery filters and more profile discovery",
       "Full compatibility breakdown",
-      "Proposed 90-day visitor history",
+      "90-day visitor history",
     ],
   },
   premium: {
     tagline: "Everything in Plus, with more ways to connect",
     features: [
       "Everything in Plus",
-      "Fair-use unlimited Explore likes",
-      "10 Daily 5 replacements or refreshes",
+      "Fair-use unlimited Explore decisions",
+      "10 Daily 5 profile-replacement credits per day",
       "Priority profile exposure",
       "Advanced Chemistry insights",
-      "Proposed 180-day visitor history",
-      "Incognito browsing and more visibility controls",
-      "Additional Video Discovery opportunities",
+      "180-day visitor history",
+      "Advanced visibility controls",
+      "Additional Video Discovery opportunities (pending approval)",
     ],
   },
   elite: {
@@ -83,8 +87,9 @@ const PLAN_DETAILS: Record<SubscriptionPlan["tier"], PlanDetails> = {
       "Priority Likes",
       "3 profile boosts per month",
       "Advanced profile performance insights",
-      "Proposed 365-day visitor history",
-      "Premium discovery filters and more Daily 5 refreshes",
+      "365-day visitor history",
+      "20 Daily 5 profile-replacement credits per day",
+      "Premium discovery filters",
       "Enhanced visibility controls and exclusive profile badges",
     ],
   },
@@ -92,16 +97,23 @@ const PLAN_DETAILS: Record<SubscriptionPlan["tier"], PlanDetails> = {
 
 export function SubscriptionPlans({
   colors,
-  styles: profileStyles,
+  openRequest = 0,
 }: {
   colors: SystemColors;
-  styles: ProfileStyles;
+  openRequest?: number;
 }) {
   const styles = useMemo(() => createStyles(colors), [colors]);
   const [visible, setVisible] = useState(false);
+  const lastOpenRequest = useRef(0);
   const [plans, setPlans] = useState<SubscriptionPlan[]>([]);
-  const [membership, setMembership] =
-    useState<SubscriptionEntitlements | null>(null);
+  const [selectedBillingIntervals, setSelectedBillingIntervals] = useState<
+    Partial<Record<SubscriptionPlan["tier"], "monthly" | "annually">>
+  >({});
+  const {
+    entitlements: membership,
+    refreshEntitlements,
+    error: membershipError,
+  } = useSubscriptionEntitlements();
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [checkout, setCheckout] = useState<SubscriptionCheckout | null>(null);
@@ -115,17 +127,42 @@ export function SubscriptionPlans({
     null,
   );
   const [cancellationError, setCancellationError] = useState<string | null>(null);
+  const [redeemCode, setRedeemCode] = useState("");
+  const [isRedeemingCode, setIsRedeemingCode] = useState(false);
+  const [redeemMessage, setRedeemMessage] = useState<string | null>(null);
+  const [redeemError, setRedeemError] = useState<string | null>(null);
+  const [redemptionHistory, setRedemptionHistory] = useState<
+    RedeemedMembershipHistoryItem[]
+  >([]);
+  const [isLoadingRedemptionHistory, setIsLoadingRedemptionHistory] =
+    useState(false);
+  const [redemptionHistoryError, setRedemptionHistoryError] = useState<
+    string | null
+  >(null);
+  const planGroups = useMemo(() => {
+    const groupsByTier = new Map<
+      SubscriptionPlan["tier"],
+      SubscriptionPlan[]
+    >();
+    plans.forEach((plan) => {
+      const group = groupsByTier.get(plan.tier) ?? [];
+      group.push(plan);
+      groupsByTier.set(plan.tier, group);
+    });
+    return Array.from(groupsByTier.values())
+      .map((group) => group.sort((left, right) => left.sortOrder - right.sortOrder))
+      .sort((left, right) => left[0].sortOrder - right[0].sortOrder);
+  }, [plans]);
 
   const loadPlans = useCallback(async () => {
     setIsLoading(true);
     setError(null);
     try {
-      const [nextPlans, nextMembership] = await Promise.all([
-        getSubscriptionPlans(),
-        getMySubscriptionEntitlements(),
-      ]);
+      const nextPlans = await getSubscriptionPlans();
       setPlans(nextPlans);
-      setMembership(nextMembership);
+      void refreshEntitlements().catch((cause: unknown) => {
+        console.error("Could not refresh subscription membership.", cause);
+      });
     } catch (cause) {
       setError(
         cause instanceof Error
@@ -135,11 +172,62 @@ export function SubscriptionPlans({
     } finally {
       setIsLoading(false);
     }
+  }, [refreshEntitlements]);
+
+  const loadRedemptionHistory = useCallback(async () => {
+    setIsLoadingRedemptionHistory(true);
+    setRedemptionHistoryError(null);
+    try {
+      setRedemptionHistory(await getMyRedeemedMembershipHistory());
+    } catch (cause) {
+      setRedemptionHistoryError(
+        cause instanceof Error
+          ? cause.message
+          : "Redeemed memberships could not be loaded.",
+      );
+    } finally {
+      setIsLoadingRedemptionHistory(false);
+    }
   }, []);
 
   useEffect(() => {
-    if (visible) void loadPlans();
-  }, [loadPlans, visible]);
+    if (openRequest > lastOpenRequest.current) {
+      lastOpenRequest.current = openRequest;
+      setVisible(true);
+    }
+  }, [openRequest]);
+
+  useEffect(() => {
+    if (visible) {
+      void loadPlans();
+      void loadRedemptionHistory();
+    }
+  }, [loadPlans, loadRedemptionHistory, visible]);
+
+  const submitRedeemCode = useCallback(async () => {
+    setIsRedeemingCode(true);
+    setRedeemError(null);
+    setRedeemMessage(null);
+    try {
+      const result = await redeemSubscriptionCode(redeemCode);
+      const endsAt = new Date(result.endsAt).toLocaleDateString();
+      setRedeemMessage(
+        result.status === "queued"
+          ? `${result.planName} will start after your current membership ends.`
+          : `${result.planName} is active until ${endsAt}. It will not renew or create a charge.`,
+      );
+      setRedeemCode("");
+      await Promise.all([loadPlans(), loadRedemptionHistory()]);
+    } catch (cause) {
+      setRedeemError(
+        cause instanceof Error
+          ? cause.message
+          : "The redeem code could not be applied.",
+      );
+    } finally {
+      setIsRedeemingCode(false);
+    }
+  }, [loadPlans, loadRedemptionHistory, redeemCode]);
 
   const checkPaymentStatus = useCallback(async (reference: string) => {
     setIsCheckingPayment(true);
@@ -154,10 +242,9 @@ export function SubscriptionPlans({
           );
           return;
         }
-        const nextMembership = await getMySubscriptionEntitlements();
-        setMembership(nextMembership);
+        const nextMembership = await refreshEntitlements();
         setCheckoutMessage(
-          nextMembership.hasPaidAccess
+          nextMembership?.hasPaidAccess
             ? `Payment confirmed. ${nextMembership.planName} is now active.`
             : "Paystack confirmed your payment. Membership is updating; check again shortly.",
         );
@@ -179,7 +266,7 @@ export function SubscriptionPlans({
     } finally {
       setIsCheckingPayment(false);
     }
-  }, []);
+  }, [refreshEntitlements]);
 
   const startCheckout = useCallback(async (plan: SubscriptionPlan) => {
     setCheckingPlanSlug(plan.slug);
@@ -251,8 +338,7 @@ export function SubscriptionPlans({
     setCancellationMessage(null);
     try {
       const currentPeriodEnd = await scheduleSubscriptionCancellation();
-      const nextMembership = await getMySubscriptionEntitlements();
-      setMembership(nextMembership);
+      await refreshEntitlements();
       setIsConfirmingCancellation(false);
       setCancellationMessage(
         `Renewal is cancelled. Your paid access remains available until ${new Date(
@@ -268,21 +354,10 @@ export function SubscriptionPlans({
     } finally {
       setIsCancelling(false);
     }
-  }, []);
+  }, [refreshEntitlements]);
 
   return (
     <>
-      <View style={styles.buttonContainer}>
-        <ProfileMenuItem
-          icon={Sparkles}
-          title="VEYRA plans"
-          subtitle="Explore Free, Plus, Premium and Elite"
-          colors={colors}
-          styles={profileStyles}
-          onPress={() => setVisible(true)}
-          isLast
-        />
-      </View>
       <Modal
         visible={visible}
         animationType="slide"
@@ -325,9 +400,30 @@ export function SubscriptionPlans({
             </View>
             <Text style={styles.notice}>
               Payments are in Test Mode. Paid membership activates only after
-              Paystack confirms payment; plan-based feature limits are not
-              active yet.
+              Paystack confirms payment. Feature access is determined by the
+              approved subscription configuration.
             </Text>
+            {membershipError && !membership ? (
+              <View>
+                <Text style={styles.checkoutError}>{membershipError}</Text>
+                <Pressable
+                  accessibilityRole="button"
+                  onPress={() =>
+                    void refreshEntitlements().catch((cause: unknown) => {
+                      console.error(
+                        "Could not refresh subscription membership.",
+                        cause,
+                      );
+                    })
+                  }
+                  style={styles.checkoutAction}
+                >
+                  <Text style={styles.checkoutActionText}>
+                    Check membership
+                  </Text>
+                </Pressable>
+              </View>
+            ) : null}
             {checkoutMessage ? (
               <View style={styles.checkoutNotice}>
                 <Text style={styles.checkoutMessage}>{checkoutMessage}</Text>
@@ -339,7 +435,13 @@ export function SubscriptionPlans({
                     style={styles.checkoutAction}
                   >
                     {isCheckingPayment ? (
-                      <ActivityIndicator color={PROFILE_ACCENT} size="small" />
+                      <VeyraLoader
+                        size={18}
+                        imageWidth={14}
+                        imageHeight={14}
+                        imageMarginBottom={0}
+                        loaderShown={false}
+                      />
                     ) : (
                       <Text style={styles.checkoutActionText}>
                         Check payment status
@@ -365,7 +467,11 @@ export function SubscriptionPlans({
             ) : null}
             {!isLoading && !error && membership ? (
               <View style={styles.membershipCard}>
-                <Text style={styles.membershipLabel}>CURRENT MEMBERSHIP</Text>
+                <Text style={styles.membershipLabel}>
+                  {membership.source === "redeem_code"
+                    ? "REDEEMED MEMBERSHIP"
+                    : "CURRENT MEMBERSHIP"}
+                </Text>
                 <Text style={styles.membershipName}>
                   {membership.planName} · {membership.status.replace(/_/g, " ")}
                 </Text>
@@ -381,7 +487,19 @@ export function SubscriptionPlans({
                       : ""}
                   </Text>
                 ) : null}
+                {membership.source === "redeem_code" ? (
+                  <Text style={styles.cancellationCopy}>
+                    No automatic renewal or charge. This redeemed membership
+                    ends on{" "}
+                    {membership.currentPeriodEnd
+                      ? new Date(
+                          membership.currentPeriodEnd,
+                        ).toLocaleDateString()
+                      : "the date shown in your redemption history"}.
+                  </Text>
+                ) : null}
                 {membership.hasPaidAccess &&
+                  membership.source === "paystack" &&
                   (membership.cancelAtPeriodEnd ||
                     membership.status === "cancelled")
                   ? (
@@ -397,6 +515,7 @@ export function SubscriptionPlans({
                   )
                   : null}
                 {membership.hasPaidAccess &&
+                  membership.source === "paystack" &&
                   (membership.status === "active" ||
                     membership.status === "past_due") &&
                   !membership.cancelAtPeriodEnd &&
@@ -409,7 +528,13 @@ export function SubscriptionPlans({
                       style={styles.cancellationAction}
                     >
                       {isCancelling ? (
-                        <ActivityIndicator color={colors.error} size="small" />
+                        <VeyraLoader
+                          size={18}
+                          imageWidth={14}
+                          imageHeight={14}
+                          imageMarginBottom={0}
+                          loaderShown={false}
+                        />
                       ) : (
                         <Text style={styles.cancellationActionText}>
                           Cancel renewal
@@ -458,9 +583,117 @@ export function SubscriptionPlans({
                 ) : null}
               </View>
             ) : null}
+            <View style={styles.redeemCard}>
+              <Text style={styles.redeemTitle}>Redeem a code</Text>
+              <Text style={styles.redeemDescription}>
+                Redeem Plus, Premium or Elite membership without a payment.
+                If you have paid access, your code is queued for after that
+                period ends.
+              </Text>
+              <TextInput
+                accessibilityLabel="Redeem code"
+                autoCapitalize="characters"
+                autoCorrect={false}
+                editable={!isRedeemingCode}
+                maxLength={64}
+                onChangeText={(value) => {
+                  setRedeemCode(value);
+                  setRedeemError(null);
+                  setRedeemMessage(null);
+                }}
+                onSubmitEditing={() => void submitRedeemCode()}
+                placeholder="VEYRA-ABCDE-FGHIJ-KLMNP-QRSTU"
+                placeholderTextColor={colors.textMuted}
+                returnKeyType="done"
+                value={redeemCode}
+                style={styles.redeemInput}
+              />
+              <Pressable
+                accessibilityRole="button"
+                disabled={!redeemCode.trim() || isRedeemingCode}
+                onPress={() => void submitRedeemCode()}
+                style={[
+                  styles.redeemButton,
+                  (!redeemCode.trim() || isRedeemingCode) &&
+                    styles.redeemButtonDisabled,
+                ]}
+              >
+                {isRedeemingCode ? (
+                  <VeyraLoader
+                    size={18}
+                    imageWidth={14}
+                    imageHeight={14}
+                    imageMarginBottom={0}
+                    loaderShown={false}
+                  />
+                ) : (
+                  <Text style={styles.redeemButtonText}>Redeem code</Text>
+                )}
+              </Pressable>
+              {redeemMessage ? (
+                <Text accessibilityRole="text" style={styles.redeemMessage}>
+                  {redeemMessage}
+                </Text>
+              ) : null}
+              {redeemError ? (
+                <Text accessibilityRole="alert" style={styles.redeemError}>
+                  {redeemError}
+                </Text>
+              ) : null}
+              <View style={styles.redemptionHistory}>
+                <Text style={styles.redemptionHistoryTitle}>
+                  Redemption history
+                </Text>
+                {isLoadingRedemptionHistory ? (
+                  <VeyraLoader
+                    size={18}
+                    imageWidth={14}
+                    imageHeight={14}
+                    imageMarginBottom={0}
+                    loaderShown={false}
+                  />
+                ) : redemptionHistoryError ? (
+                  <Text accessibilityRole="alert" style={styles.redeemError}>
+                    {redemptionHistoryError}
+                  </Text>
+                ) : redemptionHistory.length === 0 ? (
+                  <Text style={styles.redeemDescription}>
+                    Your redeemed memberships will appear here.
+                  </Text>
+                ) : (
+                  redemptionHistory.map((item) => (
+                    <View key={item.id} style={styles.redemptionHistoryItem}>
+                      <Text style={styles.redemptionHistoryName}>
+                        {item.planName} · {item.durationMonths}{" "}
+                        {item.durationMonths === 1 ? "month" : "months"}
+                      </Text>
+                      <Text style={styles.redeemDescription}>
+                        {item.status === "queued"
+                          ? `Queued · starts ${new Date(
+                              item.startsAt,
+                            ).toLocaleDateString()}`
+                          : item.status === "active"
+                            ? `Active · ends ${new Date(
+                                item.endsAt,
+                              ).toLocaleDateString()}`
+                            : `Ended ${new Date(
+                                item.endsAt,
+                              ).toLocaleDateString()}`}
+                      </Text>
+                    </View>
+                  ))
+                )}
+              </View>
+            </View>
             {isLoading ? (
               <View style={styles.loading}>
-                <ActivityIndicator color={colors.primary} />
+                <VeyraLoader
+                  size={30}
+                  imageWidth={24}
+                  imageHeight={24}
+                  imageMarginBottom={0}
+                  loaderShown={false}
+                />
                 <Text style={styles.stateText}>Loading plans…</Text>
               </View>
             ) : error ? (
@@ -474,94 +707,146 @@ export function SubscriptionPlans({
                   <Text style={styles.retryText}>Try again</Text>
                 </Pressable>
               </View>
-            ) : plans.length === 0 ? (
+            ) : planGroups.length === 0 ? (
               <Text style={styles.stateText}>No plans are currently available.</Text>
-            ) : plans.map((plan) => (
-              <View
-                key={plan.slug}
-                style={[
-                  styles.planCard,
-                  plan.slug === "premium_monthly" ? styles.popularCard : null,
-                ]}
-              >
-                {plan.slug === "premium_monthly" ? (
+            ) : planGroups.map((variants) => {
+                const firstPlan = variants[0];
+                const preferredInterval =
+                  membership?.hasPaidAccess &&
+                  membership.tier === firstPlan.tier &&
+                  membership.billingInterval !== "free"
+                    ? membership.billingInterval
+                    : selectedBillingIntervals[firstPlan.tier] ?? "monthly";
+                const plan =
+                  variants.find(
+                    (variant) =>
+                      variant.billingInterval === preferredInterval,
+                  ) ?? firstPlan;
+                const alternatePlan = variants.find(
+                  (variant) =>
+                    variant.billingInterval !== "free" &&
+                    variant.billingInterval !== plan.billingInterval,
+                );
+
+                return (
                   <View
+                    key={plan.tier}
                     style={[
-                      styles.popularBadge,
-                      { backgroundColor: PROFILE_ACCENT },
+                      styles.planCard,
+                      plan.tier === "premium" ? styles.popularCard : null,
                     ]}
                   >
-                    <Crown color="#1D1720" size={11} />
-                    <Text style={styles.popularBadgeText}>POPULAR</Text>
-                  </View>
-                ) : null}
-                <Text style={styles.planName}>{plan.name.toUpperCase()}</Text>
-                <View style={styles.priceLine}>
-                  <Text style={styles.price}>{formatPlanPrice(plan)}</Text>
-                  <Text style={styles.pricePeriod}>
-                    {plan.billingInterval === "monthly"
-                      ? "/ month"
-                      : plan.billingInterval === "annually"
-                        ? "/ year"
-                        : "forever"}
-                  </Text>
-                </View>
-                <Text style={styles.description}>{plan.description}</Text>
-                <Text style={styles.tagline}>
-                  {PLAN_DETAILS[plan.tier].tagline}
-                </Text>
-                <View style={styles.divider} />
-                {PLAN_DETAILS[plan.tier].features.map((feature) => (
-                  <View key={feature} style={styles.feature}>
-                    <Check
-                      color={colors.success}
-                      size={14}
-                      strokeWidth={2.5}
-                    />
-                    <Text style={styles.featureText}>{feature}</Text>
-                  </View>
-                ))}
-                {plan.tier !== "free" ? (
-                  <Pressable
-                    accessibilityRole="button"
-                    disabled={
-                      isLoading ||
-                      membership === null ||
-                      membership.hasPaidAccess ||
-                      checkingPlanSlug !== null ||
-                      (checkout?.status === "pending" &&
-                        checkout.planName !== plan.name)
-                    }
-                    onPress={() => void startCheckout(plan)}
-                    style={[
-                      styles.checkoutButton,
-                      (membership?.hasPaidAccess ||
-                        (checkout?.status === "pending" &&
-                          checkout.planName !== plan.name))
-                        ? styles.checkoutButtonDisabled
-                        : null,
-                    ]}
-                  >
-                    {checkingPlanSlug === plan.slug ? (
-                      <ActivityIndicator color="#1D1720" size="small" />
-                    ) : (
-                      <Text style={styles.checkoutButtonText}>
-                        {membership?.hasPaidAccess
-                          ? membership.planSlug === plan.slug
-                            ? "Current membership"
-                            : "Paid membership active"
-                          : checkout?.status === "pending" &&
-                              checkout.planName === plan.name
-                            ? "Continue checkout"
-                            : checkout?.status === "pending"
-                              ? "Another checkout is pending"
-                              : "Continue to secure checkout"}
+                    {plan.tier === "premium" ? (
+                      <View
+                        style={[
+                          styles.popularBadge,
+                          { backgroundColor: PROFILE_ACCENT },
+                        ]}
+                      >
+                        <Crown color="#1D1720" size={11} />
+                        <Text style={styles.popularBadgeText}>POPULAR</Text>
+                      </View>
+                    ) : null}
+                    <Text style={styles.planName}>
+                      {plan.name.toUpperCase()}
+                    </Text>
+                    <View style={styles.priceLine}>
+                      <Text style={styles.price}>{formatPlanPrice(plan)}</Text>
+                      <Text style={styles.pricePeriod}>
+                        {plan.billingInterval === "monthly"
+                          ? "/ month"
+                          : plan.billingInterval === "annually"
+                            ? "/ year"
+                            : "forever"}
                       </Text>
-                    )}
-                  </Pressable>
-                ) : null}
-              </View>
-            ))}
+                    </View>
+                    {alternatePlan ? (
+                      <Pressable
+                        accessibilityRole="button"
+                        accessibilityLabel={`Switch ${plan.name} billing to ${
+                          alternatePlan.billingInterval === "annually"
+                            ? "annual"
+                            : "monthly"
+                        }`}
+                        onPress={() =>
+                          setSelectedBillingIntervals((current) => ({
+                            ...current,
+                            [plan.tier]: alternatePlan.billingInterval,
+                          }))
+                        }
+                        style={styles.billingIntervalSwitch}
+                      >
+                        <Text style={styles.billingIntervalSwitchText}>
+                          Switch to{" "}
+                          {alternatePlan.billingInterval === "annually"
+                            ? "annual"
+                            : "monthly"}
+                        </Text>
+                      </Pressable>
+                    ) : null}
+                    <Text style={styles.description}>{plan.description}</Text>
+                    <Text style={styles.tagline}>
+                      {PLAN_DETAILS[plan.tier].tagline}
+                    </Text>
+                    <View style={styles.divider} />
+                    {PLAN_DETAILS[plan.tier].features.map((feature) => (
+                      <View key={feature} style={styles.feature}>
+                        <Check
+                          color={colors.success}
+                          size={14}
+                          strokeWidth={2.5}
+                        />
+                        <Text style={styles.featureText}>{feature}</Text>
+                      </View>
+                    ))}
+                    {plan.tier !== "free" ? (
+                      <Pressable
+                        accessibilityRole="button"
+                        disabled={
+                          isLoading ||
+                          membership === null ||
+                          membership.hasPaidAccess ||
+                          checkingPlanSlug !== null ||
+                          (checkout?.status === "pending" &&
+                            checkout.planName !== plan.name)
+                        }
+                        onPress={() => void startCheckout(plan)}
+                        style={[
+                          styles.checkoutButton,
+                          membership?.hasPaidAccess ||
+                          (checkout?.status === "pending" &&
+                            checkout.planName !== plan.name)
+                            ? styles.checkoutButtonDisabled
+                            : null,
+                        ]}
+                      >
+                        {checkingPlanSlug === plan.slug ? (
+                          <VeyraLoader
+                            size={18}
+                            imageWidth={14}
+                            imageHeight={14}
+                            imageMarginBottom={0}
+                            loaderShown={false}
+                          />
+                        ) : (
+                          <Text style={styles.checkoutButtonText}>
+                            {membership?.hasPaidAccess
+                              ? membership.planSlug === plan.slug
+                                ? "Current membership"
+                                : "Paid membership active"
+                              : checkout?.status === "pending" &&
+                                  checkout.planName === plan.name
+                                ? "Continue checkout"
+                                : checkout?.status === "pending"
+                                  ? "Another checkout is pending"
+                                  : "Continue to secure checkout"}
+                          </Text>
+                        )}
+                      </Pressable>
+                    ) : null}
+                  </View>
+                );
+              })}
           </ScrollView>
         </View>
       </Modal>
@@ -571,12 +856,6 @@ export function SubscriptionPlans({
 
 const createStyles = (colors: SystemColors) =>
   StyleSheet.create({
-    buttonContainer: {
-      paddingHorizontal: 9,
-      borderRadius: 14,
-      marginTop: 18,
-      backgroundColor: colors.card,
-    },
     heading: {
       flexDirection: "row",
       alignItems: "center",
@@ -661,6 +940,88 @@ const createStyles = (colors: SystemColors) =>
       borderRadius: 12,
       marginBottom: 12,
       backgroundColor: colors.surfaceSecondary,
+    },
+    redeemCard: {
+      padding: 12,
+      borderRadius: 12,
+      borderWidth: StyleSheet.hairlineWidth,
+      borderColor: colors.border,
+      marginBottom: 12,
+      backgroundColor: colors.card,
+    },
+    redeemTitle: {
+      color: colors.text,
+      fontSize: 13,
+      fontWeight: "700",
+    },
+    redeemDescription: {
+      color: colors.textSecondary,
+      fontSize: 10,
+      lineHeight: 15,
+      marginTop: 5,
+    },
+    redeemInput: {
+      minHeight: 42,
+      borderWidth: 1,
+      borderColor: colors.border,
+      borderRadius: 10,
+      paddingHorizontal: 10,
+      marginTop: 10,
+      color: colors.text,
+      backgroundColor: colors.surfaceSecondary,
+      fontSize: 12,
+      letterSpacing: 0.6,
+    },
+    redeemButton: {
+      minHeight: 38,
+      alignItems: "center",
+      justifyContent: "center",
+      borderRadius: 10,
+      marginTop: 8,
+      backgroundColor: PROFILE_ACCENT,
+    },
+    redeemButtonDisabled: {
+      opacity: 0.55,
+    },
+    redeemButtonText: {
+      color: "#1D1720",
+      fontSize: 11,
+      fontWeight: "800",
+    },
+    redeemMessage: {
+      color: colors.success,
+      fontSize: 10,
+      lineHeight: 15,
+      marginTop: 8,
+    },
+    redeemError: {
+      color: colors.error,
+      fontSize: 10,
+      lineHeight: 15,
+      marginTop: 8,
+    },
+    redemptionHistory: {
+      gap: 8,
+      marginTop: 14,
+      paddingTop: 12,
+      borderTopWidth: StyleSheet.hairlineWidth,
+      borderTopColor: colors.border,
+    },
+    redemptionHistoryTitle: {
+      color: colors.text,
+      fontSize: 11,
+      fontWeight: "700",
+    },
+    redemptionHistoryItem: {
+      gap: 2,
+      padding: 9,
+      borderRadius: 9,
+      backgroundColor: colors.surfaceSecondary,
+    },
+    redemptionHistoryName: {
+      color: colors.text,
+      fontSize: 10,
+      fontWeight: "700",
     },
     membershipLabel: {
       color: colors.textSecondary,
@@ -818,6 +1179,22 @@ const createStyles = (colors: SystemColors) =>
       alignItems: "baseline",
       gap: 4,
       marginTop: 5,
+    },
+    billingIntervalSwitch: {
+      alignSelf: "flex-start",
+      minHeight: 30,
+      justifyContent: "center",
+      paddingHorizontal: 10,
+      borderWidth: 1,
+      borderColor: colors.border,
+      borderRadius: 15,
+      marginTop: 8,
+      backgroundColor: colors.surfaceSecondary,
+    },
+    billingIntervalSwitchText: {
+      color: colors.primary,
+      fontSize: 10,
+      fontWeight: "700",
     },
     price: {
       color: colors.text,

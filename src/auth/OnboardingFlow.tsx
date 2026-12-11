@@ -1,6 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
-  Image,
   KeyboardAvoidingView,
   Platform,
   Pressable,
@@ -8,7 +7,6 @@ import {
   StyleSheet,
   Text,
   TextInput,
-  useColorScheme,
   View,
   type StyleProp,
   type ViewStyle,
@@ -32,6 +30,7 @@ import {
 import { useProfilePhotoUrls } from "../components/profile/useProfilePhotoUrls";
 import { systemColors, type SystemColors } from "../systemColors";
 import VeyraLoader from "../reusables/VeyraLoader";
+import VeyraImage from "../reusables/VeyraImage";
 import { BirthdayField } from "./BirthdayField";
 import { CityPicker } from "./CityPicker";
 
@@ -122,8 +121,7 @@ export function OnboardingFlow({
   onCancel,
   onAgeRestricted,
 }: Props) {
-  const colorScheme = useColorScheme();
-  const colors = systemColors[colorScheme === "dark" ? "dark" : "light"];
+  const colors = systemColors.dark;
   const styles = useMemo(() => createStyles(colors), [colors]);
   const recorder = useAudioRecorder(VOICE_RECORDING_OPTIONS);
   const recorderState = useAudioRecorderState(recorder, 250);
@@ -343,7 +341,7 @@ export function OnboardingFlow({
 
   return (
     <SafeAreaView style={styles.safeArea}>
-      <StatusBar style={colorScheme === "dark" ? "light" : "dark"} />
+      <StatusBar style="light" />
       <KeyboardAvoidingView
         behavior={Platform.OS === "ios" ? "padding" : undefined}
         style={styles.flex}
@@ -451,7 +449,7 @@ export function OnboardingFlow({
                         index === 0 && styles.featuredPhotoTile,
                       ]}
                     >
-                      <Image
+                      <VeyraImage
                         source={{ uri: photoUrls[index] ?? reference }}
                         style={styles.photo}
                       />

@@ -1,7 +1,10 @@
 import AsyncStorage from "@react-native-async-storage/async-storage";
+import { normalizeDiscoveryRadiusKm } from "../../data/discoveryRadius";
 
 export type PrivacySettings = {
   discoverable: boolean;
+  discoveryRadiusKm: number;
+  profileVisibilityRadiusKm: number;
   showInDailyFive: boolean;
   showInExplore: boolean;
   showDistance: boolean;
@@ -33,6 +36,8 @@ export type PrivacyData = {
 
 export const DEFAULT_PRIVACY_SETTINGS: PrivacySettings = {
   discoverable: true,
+  discoveryRadiusKm: 50,
+  profileVisibilityRadiusKm: 50,
   showInDailyFive: true,
   showInExplore: true,
   showDistance: true,
@@ -115,6 +120,12 @@ async function readCache(
       settings: {
         ...DEFAULT_PRIVACY_SETTINGS,
         ...parsed.data.settings,
+        discoveryRadiusKm: normalizeDiscoveryRadiusKm(
+          parsed.data.settings.discoveryRadiusKm,
+        ),
+        profileVisibilityRadiusKm: normalizeDiscoveryRadiusKm(
+          parsed.data.settings.profileVisibilityRadiusKm,
+        ),
       },
     },
     cachedAt: parsed.cachedAt,
@@ -152,7 +163,9 @@ function isPrivacyCache(
       (key) =>
         key === "showInExplore"
           ? settings[key] === undefined || typeof settings[key] === "boolean"
-          : typeof settings[key] === "boolean",
+          : key === "discoveryRadiusKm" || key === "profileVisibilityRadiusKm"
+            ? typeof settings[key] === "number"
+            : typeof settings[key] === "boolean",
     );
   const isValidList = (entries: unknown): entries is PrivacyListEntry[] =>
     Array.isArray(entries) &&

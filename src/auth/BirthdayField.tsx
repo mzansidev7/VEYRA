@@ -115,15 +115,28 @@ export function BirthdayField({
             <View
               style={[
                 styles.modalContent,
-                { backgroundColor: colors.surface },
+                {
+                  backgroundColor: colors.surface,
+                  borderColor: colors.border,
+                },
               ]}
             >
+              <View
+                style={[styles.modalHandle, { backgroundColor: colors.border }]}
+              />
+              <Text style={[styles.modalTitle, { color: colors.text }]}>
+                Choose your birthday
+              </Text>
               <View style={styles.modalActions}>
                 <Pressable
                   accessibilityRole="button"
                   onPress={() => setOpen(false)}
+                  style={[
+                    styles.modalActionButton,
+                    { backgroundColor: colors.surfaceSecondary },
+                  ]}
                 >
-                  <Text style={[styles.actionText, { color: colors.textMuted }]}>
+                  <Text style={[styles.actionText, { color: colors.textSecondary }]}>
                     Cancel
                   </Text>
                 </Pressable>
@@ -133,8 +146,12 @@ export function BirthdayField({
                     onChange(formatDate(draftDate));
                     setOpen(false);
                   }}
+                  style={[
+                    styles.modalActionButton,
+                    { backgroundColor: colors.primary },
+                  ]}
                 >
-                  <Text style={[styles.actionText, { color: colors.primary }]}>
+                  <Text style={[styles.actionText, { color: colors.surface }]}>
                     Done
                   </Text>
                 </Pressable>
@@ -209,18 +226,48 @@ const styles = StyleSheet.create({
   modalBackdrop: {
     flex: 1,
     justifyContent: "flex-end",
-    backgroundColor: "rgba(0,0,0,0.35)",
+    backgroundColor: "rgba(0,0,0,0.58)",
   },
   modalContent: {
-    borderTopLeftRadius: 18,
-    borderTopRightRadius: 18,
-    paddingBottom: 20,
+    borderTopLeftRadius: 26,
+    borderTopRightRadius: 26,
+    borderTopWidth: StyleSheet.hairlineWidth,
+    paddingBottom: 28,
+    paddingHorizontal: 12,
+    elevation: 14,
+    shadowColor: "#000000",
+    shadowOffset: { width: 0, height: -8 },
+    shadowOpacity: 0.18,
+    shadowRadius: 20,
+  },
+  modalHandle: {
+    width: 38,
+    height: 4,
+    alignSelf: "center",
+    marginTop: 10,
+    marginBottom: 14,
+    borderRadius: 2,
+  },
+  modalTitle: {
+    fontSize: 17,
+    fontWeight: "700",
+    paddingHorizontal: 8,
   },
   modalActions: {
     flexDirection: "row",
-    justifyContent: "space-between",
-    paddingHorizontal: 20,
-    paddingVertical: 16,
+    justifyContent: "flex-end",
+    gap: 9,
+    paddingHorizontal: 8,
+    paddingTop: 14,
+    paddingBottom: 4,
   },
-  actionText: { fontSize: 16, fontWeight: "600" },
+  modalActionButton: {
+    minWidth: 82,
+    minHeight: 40,
+    alignItems: "center",
+    justifyContent: "center",
+    paddingHorizontal: 16,
+    borderRadius: 20,
+  },
+  actionText: { fontSize: 12, fontWeight: "700" },
 });

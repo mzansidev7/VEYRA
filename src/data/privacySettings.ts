@@ -8,6 +8,10 @@ import {
   type PrivacyData,
   type PrivacySettings,
 } from "../asyncStore/profileStore/privacySettingsStore";
+import {
+  isValidDiscoveryRadiusKm,
+  normalizeDiscoveryRadiusKm,
+} from "./discoveryRadius";
 
 export type SafetyReportReason =
   | "inappropriate"
@@ -18,6 +22,8 @@ export type SafetyReportReason =
 
 const DATABASE_COLUMNS: Record<keyof PrivacySettings, string> = {
   discoverable: "discoverable",
+  discoveryRadiusKm: "discovery_radius_km",
+  profileVisibilityRadiusKm: "profile_visibility_radius_km",
   showInDailyFive: "show_in_daily_five",
   showInExplore: "show_in_explore",
   showDistance: "show_distance",
@@ -113,6 +119,15 @@ export async function savePrivacySettings(
   userId: string,
   settings: PrivacySettings,
 ): Promise<void> {
+  if (
+    !isValidDiscoveryRadiusKm(settings.discoveryRadiusKm) ||
+    !isValidDiscoveryRadiusKm(settings.profileVisibilityRadiusKm)
+  ) {
+    throw new Error(
+      "Distance must be Anywhere or a 5 km increment between 5 and 500 km.",
+    );
+  }
+
   const client = getSupabaseClient();
   const values = Object.fromEntries(
     Object.entries(DATABASE_COLUMNS).map(([field, column]) => [
@@ -258,12 +273,15 @@ function getSupabaseClient() {
 }
 
 function mapDatabaseSettings(data: Record<string, unknown>): PrivacySettings {
-  return Object.fromEntries(
+  const mapped = Object.fromEntries(
     Object.entries(DATABASE_COLUMNS).map(([field, column]) => [
       field,
-      data[column] as boolean,
+      field === "discoveryRadiusKm" || field === "profileVisibilityRadiusKm"
+        ? normalizeDiscoveryRadiusKm(data[column])
+        : data[column] as boolean,
     ]),
   ) as PrivacySettings;
+  return { ...DEFAULT_PRIVACY_SETTINGS, ...mapped };
 }
 
 function addPrivacyListEntry(

@@ -7,7 +7,8 @@ import type {
   ProfileVisitorRecord,
 } from "../data/dailyDiscovery";
 
-const LIKES_CACHE_KEY_PREFIX = "veyra:likes-feed:v1:";
+const LIKES_CACHE_KEY_PREFIX = "veyra:likes-feed:v2:";
+const LEGACY_LIKES_CACHE_KEY_PREFIX = "veyra:likes-feed:v1:";
 const VISITORS_CACHE_KEY_PREFIX = "veyra:profile-visitors:v1:";
 
 export async function getCachedLikesFeed(
@@ -60,6 +61,7 @@ export async function removeLikesTabCache(userId: string): Promise<void> {
   const encodedUserId = encodeURIComponent(userId);
   await AsyncStorage.multiRemove([
     `${LIKES_CACHE_KEY_PREFIX}${encodedUserId}`,
+    `${LEGACY_LIKES_CACHE_KEY_PREFIX}${encodedUserId}`,
     `${VISITORS_CACHE_KEY_PREFIX}${encodedUserId}`,
   ]);
 }
@@ -77,6 +79,7 @@ async function readCache(key: string): Promise<unknown | null> {
 function isLikesFeed(value: unknown): value is LikesFeed {
   return (
     isRecord(value) &&
+    typeof value.incomingAccess === "boolean" &&
     Array.isArray(value.incoming) &&
     value.incoming.every(isLikeRecord) &&
     Array.isArray(value.sent) &&
@@ -92,6 +95,7 @@ function isLikeRecord(value: unknown): value is LikeRecord {
     typeof value.id === "string" &&
     typeof value.createdAt === "string" &&
     (value.status === "pending" || value.status === "matched") &&
+    (value.priority === undefined || typeof value.priority === "boolean") &&
     isDiscoveryPerson(value.person)
   );
 }

@@ -14,6 +14,8 @@ export type SubscriptionEntitlements = {
   planSlug: string;
   planName: string;
   tier: SubscriptionPlan["tier"];
+  effectiveTier: SubscriptionPlan["tier"] | null;
+  source: "free" | "paystack" | "redeem_code";
   status:
     | "active"
     | "pending"
@@ -27,6 +29,34 @@ export type SubscriptionEntitlements = {
   currentPeriodEnd: string | null;
   cancelAtPeriodEnd: boolean;
   cancelledAt: string | null;
+  entitlementConfigVersion: number | null;
+  entitlements: Record<string, EntitlementRule> | null;
+  legacyRules: Record<string, LegacyEntitlementRule> | null;
+  usage: Record<string, EntitlementUsage> | null;
+};
+
+export type EntitlementRule = {
+  status: "approved" | "pending" | "not_included" | "existing";
+  type: string;
+  value: boolean | number | string | null;
+  [key: string]: unknown;
+};
+
+export type LegacyEntitlementRule = {
+  status: EntitlementRule["status"];
+  type: string;
+  value?: EntitlementRule["value"];
+  limit?: number;
+  [key: string]: unknown;
+};
+
+export type EntitlementUsage = {
+  status: string;
+  used: number;
+  limit: number | null;
+  period: string;
+  reset_timezone: string;
+  reset_at: string;
 };
 
 export async function getSubscriptionPlans(): Promise<SubscriptionPlan[]> {
@@ -98,6 +128,7 @@ export async function getMySubscriptionEntitlements(): Promise<SubscriptionEntit
     typeof value.planSlug !== "string" ||
     typeof value.planName !== "string" ||
     !isPlanTier(value.tier) ||
+    !isSubscriptionSource(value.source) ||
     !isSubscriptionStatus(value.status) ||
     typeof value.hasPaidAccess !== "boolean" ||
     !isBillingInterval(value.billingInterval) ||
@@ -109,10 +140,14 @@ export async function getMySubscriptionEntitlements(): Promise<SubscriptionEntit
     throw new Error("The subscription membership response was invalid.");
   }
 
+  const entitlementMetadata = normalizeEntitlementMetadata(value);
+
   return {
     planSlug: value.planSlug,
     planName: value.planName,
     tier: value.tier,
+    effectiveTier: entitlementMetadata?.effectiveTier ?? null,
+    source: value.source,
     status: value.status,
     hasPaidAccess: value.hasPaidAccess,
     billingInterval: value.billingInterval,
@@ -120,7 +155,182 @@ export async function getMySubscriptionEntitlements(): Promise<SubscriptionEntit
     currentPeriodEnd: value.currentPeriodEnd,
     cancelAtPeriodEnd: value.cancelAtPeriodEnd,
     cancelledAt: value.cancelledAt,
+    entitlementConfigVersion: entitlementMetadata?.version ?? null,
+    entitlements: entitlementMetadata?.entitlements ?? null,
+    legacyRules: entitlementMetadata?.legacyRules ?? null,
+    usage: entitlementMetadata?.usage ?? null,
   };
+}
+
+function normalizeEntitlementMetadata(value: Record<string, unknown>): {
+  effectiveTier: SubscriptionPlan["tier"] | null;
+  version: number | null;
+  entitlements: Record<string, EntitlementRule> | null;
+  legacyRules: Record<string, LegacyEntitlementRule> | null;
+  usage: Record<string, EntitlementUsage> | null;
+} | null {
+  const entitlementFields = [
+    "effectiveTier",
+    "entitlementConfigVersion",
+    "entitlements",
+    "legacyRules",
+    "usage",
+  ] as const;
+  const hasEntitlementMetadata = entitlementFields.some((key) =>
+    Object.prototype.hasOwnProperty.call(value, key)
+  );
+  if (!hasEntitlementMetadata) return null;
+
+  const effectiveTier = value.effectiveTier;
+  if (
+    effectiveTier !== undefined &&
+    effectiveTier !== null &&
+    !isPlanTier(effectiveTier)
+  ) {
+    throw new Error("The subscription entitlement configuration was invalid.");
+  }
+  const version = value.entitlementConfigVersion;
+  if (
+    version !== undefined &&
+    version !== null &&
+    (typeof version !== "number" ||
+      !Number.isInteger(version) ||
+      version < 1)
+  ) {
+    throw new Error("The subscription entitlement configuration was invalid.");
+  }
+
+  const entitlements = normalizeOptionalEntitlementRuleMap(
+    value.entitlements,
+  );
+  const legacyRules = normalizeOptionalLegacyRuleMap(value.legacyRules);
+  const usage = normalizeOptionalEntitlementUsageMap(value.usage);
+
+  return {
+    effectiveTier: isPlanTier(effectiveTier) ? effectiveTier : null,
+    version: typeof version === "number" ? version : null,
+    entitlements,
+    legacyRules,
+    usage,
+  };
+}
+
+function normalizeOptionalLegacyRuleMap(
+  value: unknown,
+): Record<string, LegacyEntitlementRule> | null {
+  if (value === undefined || value === null) return null;
+  if (!isRecord(value) || !isLegacyEntitlementRuleMap(value)) {
+    throw new Error("The subscription entitlement configuration was invalid.");
+  }
+  return value;
+}
+
+function isLegacyEntitlementRuleMap(
+  value: Record<string, unknown>,
+): value is Record<string, LegacyEntitlementRule> {
+  return Object.values(value).every((rule) =>
+    isRecord(rule) &&
+    (
+      rule.status === "approved" ||
+      rule.status === "pending" ||
+      rule.status === "not_included" ||
+      rule.status === "existing"
+    ) &&
+    typeof rule.type === "string" &&
+    (
+      isEntitlementRuleValue(rule.value) ||
+      (
+        typeof rule.limit === "number" &&
+        Number.isInteger(rule.limit) &&
+        rule.limit >= 0
+      )
+    )
+  );
+}
+
+function isEntitlementRuleValue(
+  value: unknown,
+): value is EntitlementRule["value"] {
+  return typeof value === "boolean" ||
+    typeof value === "number" ||
+    typeof value === "string" ||
+    value === null;
+}
+
+function normalizeOptionalEntitlementRuleMap(
+  value: unknown,
+): Record<string, EntitlementRule> | null {
+  if (value === undefined || value === null) return null;
+  const normalized = normalizeEntitlementRuleMap(value);
+  if (!normalized) {
+    throw new Error("The subscription entitlement configuration was invalid.");
+  }
+  return normalized;
+}
+
+function normalizeOptionalEntitlementUsageMap(
+  value: unknown,
+): Record<string, EntitlementUsage> | null {
+  if (value === undefined || value === null) return null;
+  const normalized = normalizeEntitlementUsageMap(value);
+  if (!normalized) {
+    throw new Error("The subscription entitlement configuration was invalid.");
+  }
+  return normalized;
+}
+
+function isEntitlementRuleMap(
+  value: unknown,
+): value is Record<string, EntitlementRule> {
+  return isRecord(value) && Object.values(value).every((rule) =>
+    isRecord(rule) &&
+    (
+      rule.status === "approved" ||
+      rule.status === "pending" ||
+      rule.status === "not_included" ||
+      rule.status === "existing"
+    ) &&
+    typeof rule.type === "string" &&
+    (
+      typeof rule.value === "boolean" ||
+      typeof rule.value === "number" ||
+      typeof rule.value === "string" ||
+      rule.value === null
+    )
+  );
+}
+
+function normalizeEntitlementRuleMap(
+  value: unknown,
+): Record<string, EntitlementRule> | null {
+  if (!isRecord(value) || !isEntitlementRuleMap(value)) return null;
+  return value;
+}
+
+function isEntitlementUsageMap(
+  value: unknown,
+): value is Record<string, EntitlementUsage> {
+  return isRecord(value) && Object.values(value).every((usage) =>
+    isRecord(usage) &&
+    typeof usage.status === "string" &&
+    typeof usage.used === "number" &&
+    Number.isInteger(usage.used) &&
+    (usage.limit === null ||
+      (typeof usage.limit === "number" &&
+        Number.isInteger(usage.limit) &&
+        usage.limit >= 0)) &&
+    typeof usage.period === "string" &&
+    typeof usage.reset_timezone === "string" &&
+    typeof usage.reset_at === "string" &&
+    !Number.isNaN(Date.parse(usage.reset_at))
+  );
+}
+
+function normalizeEntitlementUsageMap(
+  value: unknown,
+): Record<string, EntitlementUsage> | null {
+  if (!isRecord(value) || !isEntitlementUsageMap(value)) return null;
+  return value;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -154,6 +364,12 @@ function isSubscriptionStatus(
     value === "expired" ||
     value === "incomplete"
   );
+}
+
+function isSubscriptionSource(
+  value: unknown,
+): value is SubscriptionEntitlements["source"] {
+  return value === "free" || value === "paystack" || value === "redeem_code";
 }
 
 function isBillingInterval(

@@ -1,4 +1,8 @@
 import { createClient } from "npm:@supabase/supabase-js@2";
+import {
+  hasClientEntitlementOverride,
+  withDailyFiveReplacementFeed,
+} from "./replacementResponse.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -9,6 +13,17 @@ const corsHeaders = {
 
 const DEFAULT_TIMEZONE = "Africa/Johannesburg";
 const PHOTO_URL_TTL_SECONDS = 86400;
+
+function isValidDiscoveryRadiusKm(value: unknown): value is number {
+  return (
+    typeof value === "number"
+    && Number.isInteger(value)
+    && (
+      value === 0
+      || (value >= 5 && value <= 500 && value % 5 === 0)
+    )
+  );
+}
 
 async function requireDailyFiveCompletion(
   adminClient: ReturnType<typeof createClient>,
@@ -721,13 +736,21 @@ Deno.serve(async (request: Request) => {
     if (error) return jsonResponse({ error: error.message }, 400);
 
     try {
-      if (!isRecord(data)) throw new Error("The Likes response was invalid.");
+      if (
+        !isRecord(data) ||
+        typeof data.incoming_access !== "boolean"
+      ) {
+        throw new Error("The Likes response was invalid.");
+      }
       const [incoming, sent, matches] = await Promise.all([
         signCards(adminClient, data.incoming, true),
         signCards(adminClient, data.sent),
         signCards(adminClient, data.matches),
       ]);
-      return jsonResponse({ incoming, sent, matches }, 200);
+      return jsonResponse(
+        { incoming_access: data.incoming_access, incoming, sent, matches },
+        200,
+      );
     } catch (error) {
       return jsonResponse(
         {
@@ -753,8 +776,18 @@ Deno.serve(async (request: Request) => {
     if (error) return jsonResponse({ error: error.message }, 400);
 
     try {
-      const visitors = await signCards(adminClient, data);
-      return jsonResponse({ visitors }, 200);
+      if (
+        !isRecord(data) ||
+        !Array.isArray(data.visitors) ||
+        typeof data.has_older_history !== "boolean"
+      ) {
+        throw new Error("The profile visitors response was invalid.");
+      }
+      const visitors = await signCards(adminClient, data.visitors);
+      return jsonResponse(
+        { visitors, has_older_history: data.has_older_history },
+        200,
+      );
     } catch (error) {
       return jsonResponse(
         {
@@ -822,7 +855,12 @@ Deno.serve(async (request: Request) => {
       p_sender_id: body.senderId,
       p_action: body.action,
     });
-    if (error) return jsonResponse({ error: error.message }, 409);
+    if (error) {
+      return jsonResponse(
+        { error: error.message },
+        error.code === "42501" ? 403 : 409,
+      );
+    }
     return jsonResponse(data, 200);
   }
 
@@ -857,21 +895,22 @@ Deno.serve(async (request: Request) => {
 
   if (body.operation === "explore-feed") {
     const radiusKm = body.radiusKm;
-    const intention =
-      typeof body.intention === "string" && body.intention.length <= 100
-        ? body.intention
-        : null;
-    if (
-      typeof radiusKm !== "number" ||
-      !Number.isInteger(radiusKm) ||
-      radiusKm < 5 ||
-      radiusKm > 200
-    ) {
+    const intention = null;
+    if (!isValidDiscoveryRadiusKm(radiusKm)) {
       return jsonResponse(
-        { error: "Explore radius must be between 5 and 200 km." },
+        {
+          error:
+            "Explore radius must be Anywhere or a 5 km increment between 5 and 500 km.",
+        },
         400,
       );
     }
+    const radiusError = await requireSavedExploreRadius(
+      adminClient,
+      user.id,
+      radiusKm,
+    );
+    if (radiusError) return radiusError;
 
     const timezone =
       typeof body.timezone === "string" && body.timezone.length <= 100
@@ -899,7 +938,11 @@ Deno.serve(async (request: Request) => {
       if (!isRecord(data) || !Array.isArray(data.profiles)) {
         throw new Error("The Explore response was invalid.");
       }
-      const profiles = await signCards(adminClient, data.profiles, true);
+      const profiles = await signCards(
+        adminClient,
+        data.out_of_radius === true ? [] : data.profiles,
+        true,
+      );
       return jsonResponse({ ...data, profiles }, 200);
     } catch (error) {
       return jsonResponse(
@@ -915,21 +958,22 @@ Deno.serve(async (request: Request) => {
   }
 
   if (body.operation === "explore-decide") {
+    const radiusKm = body.radiusKm;
     if (
       typeof body.targetUserId !== "string" ||
       !isUuid(body.targetUserId) ||
       !isDiscoveryAction(body.action) ||
-      typeof body.radiusKm !== "number" ||
-      !Number.isInteger(body.radiusKm) ||
-      body.radiusKm < 5 ||
-      body.radiusKm > 200
+      !isValidDiscoveryRadiusKm(radiusKm)
     ) {
       return jsonResponse({ error: "The Explore action is invalid." }, 400);
     }
-    const intention =
-      typeof body.intention === "string" && body.intention.length <= 100
-        ? body.intention
-        : null;
+    const radiusError = await requireSavedExploreRadius(
+      adminClient,
+      user.id,
+      radiusKm,
+    );
+    if (radiusError) return radiusError;
+    const intention = null;
     const timezone =
       typeof body.timezone === "string" && body.timezone.length <= 100
         ? body.timezone
@@ -946,11 +990,93 @@ Deno.serve(async (request: Request) => {
       p_target_user_id: body.targetUserId,
       p_action: body.action,
       p_timezone: timezone,
-      p_radius_km: body.radiusKm,
+      p_radius_km: radiusKm,
       p_intention: intention,
     });
-    if (error) return jsonResponse({ error: error.message }, 409);
+    if (error) {
+      if (error.code === "P4290") {
+        const retryAfter =
+          typeof error.details === "string" && /^\d+$/.test(error.details)
+            ? Math.max(1, Number(error.details))
+            : 1;
+        return jsonResponse(
+          {
+            error: "Explore rapid-action limit reached.",
+            code: "EXPLORE_RATE_LIMITED",
+            retry_after: retryAfter,
+          },
+          429,
+          { "Retry-After": String(retryAfter) },
+        );
+      }
+      return jsonResponse(
+        { error: error.message },
+        error.code === "42501" ? 403 : 409,
+      );
+    }
     return jsonResponse(data, 200);
+  }
+
+  if (body.operation === "replace-daily-five") {
+    if (hasClientEntitlementOverride(body)) {
+      return jsonResponse(
+        { error: "Replacement entitlements are determined by your account." },
+        400,
+      );
+    }
+    if (
+      typeof body.recommendationId !== "string" ||
+      !isUuid(body.recommendationId) ||
+      typeof body.requestId !== "string" ||
+      !isUuid(body.requestId)
+    ) {
+      return jsonResponse(
+        { error: "The Daily 5 replacement request is invalid." },
+        400,
+      );
+    }
+
+    const { data: replacement, error: replacementError } =
+      await adminClient.rpc("replace_daily_five_recommendation", {
+        p_user_id: user.id,
+        p_recommendation_id: body.recommendationId,
+        p_request_id: body.requestId,
+      });
+    if (replacementError) {
+      return jsonResponse(
+        { error: replacementError.message },
+        replacementError.code === "42501" ? 403 : 409,
+      );
+    }
+
+    const { data: feedData, error: feedError } = await adminClient.rpc(
+      "get_daily_five_feed",
+      {
+        p_user_id: user.id,
+        p_timezone: DEFAULT_TIMEZONE,
+      },
+    );
+    if (feedError) {
+      console.error("Could not reload Daily 5 after a replacement.", feedError);
+      return jsonResponse(
+        withDailyFiveReplacementFeed(replacement, null),
+        200,
+      );
+    }
+
+    try {
+      const feed = await signFeedPhotos(adminClient, feedData, user.id);
+      return jsonResponse(
+        withDailyFiveReplacementFeed(replacement, feed),
+        200,
+      );
+    } catch (error) {
+      console.error("Could not sign Daily 5 replacement feed photos.", error);
+      return jsonResponse(
+        withDailyFiveReplacementFeed(replacement, null),
+        200,
+      );
+    }
   }
 
   if (body.operation === "decide") {
@@ -1385,8 +1511,13 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function isDiscoveryAction(
   value: unknown,
-): value is "like" | "superlike" | "pass" {
-  return value === "like" || value === "superlike" || value === "pass";
+): value is "like" | "superlike" | "priority_like" | "pass" {
+  return (
+    value === "like" ||
+    value === "superlike" ||
+    value === "priority_like" ||
+    value === "pass"
+  );
 }
 
 function isUuid(value: string): boolean {
@@ -1395,9 +1526,50 @@ function isUuid(value: string): boolean {
   );
 }
 
-function jsonResponse(body: unknown, status: number): Response {
+async function requireSavedExploreRadius(
+  client: ReturnType<typeof createClient>,
+  userId: string,
+  radiusKm: number,
+): Promise<Response | null> {
+  const { data, error } = await client
+    .from("user_privacy_settings")
+    .select("discovery_radius_km")
+    .eq("user_id", userId)
+    .maybeSingle();
+
+  if (error) {
+    return jsonResponse(
+      { error: `Could not verify your saved Explore radius: ${error.message}` },
+      500,
+    );
+  }
+  const savedRadius: unknown = data?.discovery_radius_km ?? 50;
+  if (!isValidDiscoveryRadiusKm(savedRadius)) {
+    return jsonResponse(
+      { error: "Your saved Explore radius is invalid." },
+      500,
+    );
+  }
+  if (savedRadius !== radiusKm) {
+    return jsonResponse(
+      { error: "Refresh your saved Explore radius before continuing." },
+      409,
+    );
+  }
+  return null;
+}
+
+function jsonResponse(
+  body: unknown,
+  status: number,
+  extraHeaders: Record<string, string> = {},
+): Response {
   return new Response(JSON.stringify(body), {
     status,
-    headers: { ...corsHeaders, "Content-Type": "application/json" },
+    headers: {
+      ...corsHeaders,
+      "Content-Type": "application/json",
+      ...extraHeaders,
+    },
   });
 }

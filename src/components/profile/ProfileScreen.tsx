@@ -1,17 +1,16 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
-  Image,
   Modal,
   Pressable,
   ScrollView,
   StyleSheet,
   Text,
   View,
-  useColorScheme,
   useWindowDimensions,
 } from "react-native";
 import type { ScrollViewInstance } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
+import VeyraImage from "../../reusables/VeyraImage";
 import {
   Bell,
   Eye,
@@ -56,6 +55,7 @@ import { getProfileCompletion } from "./profileCompletion";
 import { useProfileVoiceIntroUrl } from "./useProfileVoiceIntroUrl";
 import { SubscriptionPlans } from "./SubscriptionPlans";
 import { AppReleaseModal } from "./AppReleaseModal";
+import type { AppReleaseUpdate } from "../../data/appReleases";
 
 const PROFILE_ACCENT = brandColors.accent;
 
@@ -64,6 +64,8 @@ type ProfileScreenProps = {
   userId: string | null;
   userEmail: string | null;
   initialPanel?: "privacy" | null;
+  openSubscriptionPlansRequest?: number;
+  onReleaseUpdatesViewed: (releases: AppReleaseUpdate[]) => void;
   onEditProfile: (step?: Exclude<OnboardingStep, "complete">) => void;
   onSignOut: () => void;
   onAccountDeleted: () => Promise<void>;
@@ -74,12 +76,13 @@ export function ProfileScreen({
   userId,
   userEmail,
   initialPanel = null,
+  openSubscriptionPlansRequest = 0,
+  onReleaseUpdatesViewed,
   onEditProfile,
   onSignOut,
   onAccountDeleted,
 }: ProfileScreenProps) {
-  const colorScheme = useColorScheme();
-  const colors = systemColors[colorScheme === "dark" ? "dark" : "light"];
+  const colors = systemColors.dark;
   const styles = useMemo(() => createStyles(colors), [colors]);
   const { width: screenWidth } = useWindowDimensions();
   const [panel, setPanel] = useState<ProfilePanel | null>(initialPanel);
@@ -375,7 +378,10 @@ export function ProfileScreen({
           />
         </View>
 
-        <SubscriptionPlans colors={colors} styles={styles} />
+        <SubscriptionPlans
+          colors={colors}
+          openRequest={openSubscriptionPlansRequest}
+        />
 
         <View style={[styles.menuGroup, { marginTop: 16 }]}>
           <ProfileMenuItem
@@ -405,6 +411,7 @@ export function ProfileScreen({
       <AppReleaseModal
         visible={releaseModalVisible}
         colors={colors}
+        onReleasesViewed={onReleaseUpdatesViewed}
         onClose={() => setReleaseModalVisible(false)}
       />
 
@@ -482,7 +489,7 @@ export function ProfileScreen({
                 key={`${photo}-${index}`}
                 style={[styles.photoViewerPage, { width: screenWidth }]}
               >
-                <Image
+                <VeyraImage
                   accessibilityLabel={`Profile photo ${index + 1}`}
                   source={{ uri: photo }}
                   resizeMode="contain"
@@ -639,6 +646,11 @@ const createStyles = (colors: SystemColors) =>
       color: "#FFFFFF",
       fontSize: 14,
       fontWeight: "600",
+      paddingHorizontal: 12,
+      paddingVertical: 7,
+      overflow: "hidden",
+      borderRadius: 16,
+      backgroundColor: "rgba(255,255,255,0.12)",
     },
     photoViewerClose: {
       position: "absolute",
@@ -649,6 +661,7 @@ const createStyles = (colors: SystemColors) =>
       alignItems: "center",
       justifyContent: "center",
       borderRadius: 20,
+      backgroundColor: "rgba(255,255,255,0.12)",
     },
     photoViewerPager: {
       flex: 1,
@@ -1432,6 +1445,220 @@ const createStyles = (colors: SystemColors) =>
       paddingHorizontal: 13,
       borderRadius: 13,
       backgroundColor: colors.card,
+    },
+    privacyDistanceCard: {
+      gap: 10,
+      paddingHorizontal: 13,
+      paddingVertical: 13,
+      marginBottom: 10,
+      borderRadius: 13,
+      backgroundColor: colors.card,
+    },
+    privacyDistanceTitleRow: {
+      flexDirection: "row",
+      alignItems: "center",
+      gap: 8,
+    },
+    privacyDistanceTitle: {
+      flex: 1,
+      minWidth: 0,
+    },
+    privacyDocsButton: {
+      minHeight: 28,
+      alignItems: "center",
+      justifyContent: "center",
+      paddingHorizontal: 10,
+      borderWidth: StyleSheet.hairlineWidth,
+      borderColor: brandColors.accent,
+      borderRadius: 14,
+    },
+    privacyDocsButtonText: {
+      color: brandColors.accent,
+      fontSize: 10,
+      fontWeight: "700",
+    },
+    privacyDocsModalRoot: {
+      flex: 1,
+      justifyContent: "flex-end",
+    },
+    privacyDocsModalBackdrop: {
+      ...StyleSheet.absoluteFill,
+      backgroundColor: "rgba(0, 0, 0, 0.55)",
+    },
+    privacyDocsSheet: {
+      width: "100%",
+      maxHeight: "84%",
+      gap: 16,
+      paddingHorizontal: 22,
+      paddingTop: 22,
+      paddingBottom: 28,
+      borderTopLeftRadius: 26,
+      borderTopRightRadius: 26,
+      borderTopWidth: StyleSheet.hairlineWidth,
+      borderColor: colors.border,
+      backgroundColor: colors.card,
+    },
+    privacyDocsModalHeader: {
+      flexDirection: "row",
+      alignItems: "center",
+      gap: 11,
+    },
+    privacyDocsIconBadge: {
+      width: 46,
+      height: 46,
+      alignItems: "center",
+      justifyContent: "center",
+      borderWidth: StyleSheet.hairlineWidth,
+      borderColor: colors.border,
+      borderRadius: 16,
+      backgroundColor: colors.surfaceSecondary,
+    },
+    privacyDocsHeaderCopy: {
+      flex: 1,
+      gap: 4,
+    },
+    privacyDocsEyebrow: {
+      color: brandColors.accent,
+      fontSize: 9,
+      fontWeight: "800",
+      letterSpacing: 0.9,
+    },
+    privacyDocsModalTitle: {
+      flex: 1,
+      color: colors.text,
+      fontSize: 16,
+      fontWeight: "700",
+    },
+    privacyDocsCloseButton: {
+      width: 36,
+      height: 36,
+      alignItems: "center",
+      justifyContent: "center",
+      borderRadius: 18,
+      backgroundColor: colors.surfaceSecondary,
+    },
+    privacyDocsScroll: {
+      flexShrink: 1,
+    },
+    privacyDocsModalContent: {
+      gap: 12,
+      paddingBottom: 8,
+    },
+    privacyDocsLeadCard: {
+      gap: 7,
+      padding: 15,
+      borderWidth: StyleSheet.hairlineWidth,
+      borderColor: colors.border,
+      borderRadius: 16,
+      backgroundColor: colors.surfaceSecondary,
+    },
+    privacyDocsLeadLabel: {
+      color: brandColors.accent,
+      fontSize: 9,
+      fontWeight: "800",
+      letterSpacing: 0.7,
+    },
+    privacyDocsLeadText: {
+      color: colors.text,
+      fontSize: 13,
+      fontWeight: "600",
+      lineHeight: 19,
+    },
+    privacyDocsSection: {
+      gap: 6,
+      paddingHorizontal: 2,
+    },
+    privacyDocsHeading: {
+      color: colors.text,
+      fontSize: 13,
+      fontWeight: "700",
+    },
+    privacyDocsText: {
+      color: colors.textSecondary,
+      fontSize: 12,
+      lineHeight: 18,
+    },
+    privacyDocsRangeRow: {
+      flexDirection: "row",
+      gap: 10,
+    },
+    privacyDocsRangeCard: {
+      flex: 1,
+      minWidth: 0,
+      gap: 6,
+      padding: 12,
+      borderWidth: StyleSheet.hairlineWidth,
+      borderColor: colors.border,
+      borderRadius: 14,
+      backgroundColor: colors.surfaceSecondary,
+    },
+    privacyDocsRangeValue: {
+      color: colors.text,
+      fontSize: 12,
+      fontWeight: "700",
+    },
+    privacyDocsRangeLabel: {
+      color: colors.textSecondary,
+      fontSize: 10,
+      lineHeight: 14,
+    },
+    privacyDocsSaveNote: {
+      padding: 12,
+      borderLeftWidth: 3,
+      borderLeftColor: brandColors.accent,
+      borderRadius: 10,
+      backgroundColor: colors.surfaceSecondary,
+    },
+    privacyDocsSaveNoteText: {
+      color: colors.textSecondary,
+      fontSize: 11,
+      lineHeight: 16,
+    },
+    privacyDistanceValue: {
+      color: brandColors.accent,
+      fontSize: 24,
+      fontWeight: "800",
+    },
+    privacySliderTouchArea: {
+      height: 40,
+      justifyContent: "center",
+    },
+    privacySliderTrack: {
+      position: "absolute",
+      left: 10,
+      right: 10,
+      top: 17,
+      height: 5,
+      borderRadius: 3,
+      backgroundColor: colors.border,
+    },
+    privacySliderFill: {
+      height: 5,
+      borderRadius: 3,
+      backgroundColor: brandColors.accent,
+    },
+    privacySliderThumb: {
+      position: "absolute",
+      top: -8,
+      width: 21,
+      height: 21,
+      marginLeft: -10,
+      borderWidth: 3,
+      borderColor: colors.card,
+      borderRadius: 11,
+      backgroundColor: brandColors.accent,
+    },
+    privacySliderLabels: {
+      flexDirection: "row",
+      justifyContent: "space-between",
+    },
+    privacySliderEndLabels: {
+      flexDirection: "row",
+      gap: 8,
+    },
+    privacySliderLabel: {
+      color: colors.textMuted,
+      fontSize: 10,
     },
     privacyRow: {
       minHeight: 68,

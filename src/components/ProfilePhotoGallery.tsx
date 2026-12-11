@@ -1,6 +1,5 @@
 import { useEffect, useRef, useState } from "react";
 import {
-  Image,
   Modal,
   Pressable,
   ScrollView,
@@ -16,6 +15,7 @@ import {
 } from "react-native-safe-area-context";
 import { Eye, X } from "lucide-react-native";
 import type { ReactNode } from "react";
+import VeyraImage from "../reusables/VeyraImage";
 
 type Props = {
   photos: string[];
@@ -161,7 +161,7 @@ export function ProfilePhotoGallery({
               selectedIndex === index && styles.thumbnailButtonSelected,
             ]}
           >
-            <Image
+            <VeyraImage
               source={{ uri: photo }}
               resizeMode="cover"
               style={styles.thumbnailImage}
@@ -244,7 +244,7 @@ export function ProfilePhotoGallery({
                     onPress={openViewer}
                     style={StyleSheet.absoluteFill}
                   >
-                    <Image
+                    <VeyraImage
                       accessibilityLabel={`Profile photo ${index + 1}`}
                       source={{ uri: photo }}
                       resizeMode="cover"
@@ -325,7 +325,7 @@ export function ProfilePhotoGallery({
                   { width: screenWidth, height: screenHeight },
                 ]}
               >
-                <Image
+                <VeyraImage
                   accessibilityLabel={`Profile photo ${index + 1}`}
                   source={{ uri: photo }}
                   resizeMode="cover"
@@ -490,6 +490,11 @@ const styles = StyleSheet.create({
     color: "#FFFFFF",
     fontSize: 13,
     fontWeight: "700",
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    overflow: "hidden",
+    borderRadius: 16,
+    backgroundColor: "rgba(255,255,255,0.12)",
   },
   viewerClose: {
     position: "absolute",

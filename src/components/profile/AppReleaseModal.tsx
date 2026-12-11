@@ -1,6 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
 import {
-  Image,
   Linking,
   Modal,
   Platform,
@@ -27,6 +26,7 @@ import {
   X,
 } from "lucide-react-native";
 import VeyraLoader from "../../reusables/VeyraLoader";
+import VeyraImage from "../../reusables/VeyraImage";
 import { getAppReleases } from "../../data/appReleases";
 import type { AppReleaseMedia, AppReleaseUpdate } from "../../data/appReleases";
 import type { SystemColors } from "../../systemColors";
@@ -35,6 +35,7 @@ type Props = {
   visible: boolean;
   colors: SystemColors;
   onClose: () => void;
+  onReleasesViewed: (releases: AppReleaseUpdate[]) => void;
 };
 
 const mediaCardStyle = {
@@ -76,7 +77,7 @@ function ReleaseMediaCard({
       ]}
     >
       {media.kind === "image" ? (
-        <Image
+        <VeyraImage
           accessibilityLabel="Version update image"
           resizeMode="contain"
           source={{ uri: media.url }}
@@ -213,7 +214,12 @@ function ReleaseHistoryList({
   );
 }
 
-export function AppReleaseModal({ visible, colors, onClose }: Props) {
+export function AppReleaseModal({
+  visible,
+  colors,
+  onClose,
+  onReleasesViewed,
+}: Props) {
   const themedStyles = useMemo(() => createStyles(colors), [colors]);
   const [releases, setReleases] = useState<AppReleaseUpdate[]>([]);
   const [selectedReleaseId, setSelectedReleaseId] = useState<string | null>(
@@ -232,7 +238,10 @@ export function AppReleaseModal({ visible, colors, onClose }: Props) {
     setSelectedReleaseId(null);
     void getAppReleases()
       .then((latestReleases) => {
-        if (active) setReleases(latestReleases);
+        if (active) {
+          setReleases(latestReleases);
+          onReleasesViewed(latestReleases);
+        }
       })
       .catch((error: unknown) => {
         if (active) {
@@ -250,7 +259,7 @@ export function AppReleaseModal({ visible, colors, onClose }: Props) {
     return () => {
       active = false;
     };
-  }, [visible]);
+  }, [onReleasesViewed, visible]);
 
   const release =
     releases.find((item) => item.id === selectedReleaseId) ?? null;
@@ -365,6 +374,7 @@ export function AppReleaseModal({ visible, colors, onClose }: Props) {
               imageWidth={40}
               imageHeight={40}
               imageMarginBottom={8}
+              loaderShown={false}
             />
           </View>
         ) : loadError ? (

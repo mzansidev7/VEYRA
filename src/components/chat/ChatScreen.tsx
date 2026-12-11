@@ -78,6 +78,7 @@ import {
   enableAppSwitcherProtectionAsync,
   preventScreenCaptureAsync,
 } from "expo-screen-capture";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { IdentityVerifiedBadge } from "../IdentityVerifiedBadge";
 import { ProfilePhotoGallery } from "../ProfilePhotoGallery";
 import { MomentsFeature } from "../moments/MomentsFeature";
@@ -156,6 +157,7 @@ import {
 import { initializeLiveKit } from "../../lib/liveKit";
 import type { VideoCallRoomProps } from "../video/VideoCallRoom";
 import VeyraLoader from "../../reusables/VeyraLoader";
+import VeyraImage from "../../reusables/VeyraImage";
 
 type ChatFilter = "all" | "unread" | "new" | "archived";
 type ActiveConversation = {
@@ -261,9 +263,10 @@ function MomentReplyCard({
     return () => clearTimeout(timeout);
   }, [momentReply.expiresAt]);
 
-  const mediaLabel = momentReply.mediaType === "text"
-    ? "Text Moment"
-    : `${momentReply.mediaType === "video" ? "Video" : "Photo"} Moment`;
+  const mediaLabel =
+    momentReply.mediaType === "text"
+      ? "Text Moment"
+      : `${momentReply.mediaType === "video" ? "Video" : "Photo"} Moment`;
 
   return (
     <View style={momentReplyStyles.container}>
@@ -391,8 +394,6 @@ export function ChatScreen({
   >(null);
   const [mediaSendFailed, setMediaSendFailed] = useState(false);
   const [replyTarget, setReplyTarget] = useState<ChatMessage | null>(null);
-  const [pendingMomentReply, setPendingMomentReply] =
-    useState<ChatMomentReply | null>(null);
   const [messageMenuTarget, setMessageMenuTarget] =
     useState<ChatMessage | null>(null);
   const [isAttachmentMenuVisible, setIsAttachmentMenuVisible] = useState(false);
@@ -492,7 +493,8 @@ export function ChatScreen({
       });
     void refresh();
     const unsubscribe = subscribeToMomentChanges(
-      () => {
+      (table) => {
+        if (table === "moment_reactions") return;
         if (refreshTimer) clearTimeout(refreshTimer);
         refreshTimer = setTimeout(() => {
           refreshTimer = null;
@@ -1201,6 +1203,7 @@ export function ChatScreen({
                 imageWidth={48}
                 imageHeight={48}
                 imageMarginBottom={10}
+                loaderShown={false}
               />
             ) : null}
             {videoCallError ? (
@@ -1433,7 +1436,6 @@ export function ChatScreen({
       setDraft("");
       setMediaDrafts([]);
       setReplyTarget(null);
-      setPendingMomentReply(null);
       setUploadProgress("");
       setUploadProgressPercent(null);
       setMediaSendFailed(false);
@@ -1472,40 +1474,24 @@ export function ChatScreen({
   );
 
   const replyToMomentAuthor = useCallback(
-    (
-      authorId: string,
-      message: string,
-      momentReply: ChatMomentReply,
-    ) => {
+    async (authorId: string, message: string, momentReply: ChatMomentReply) => {
       const conversation = feed?.conversations.find(
         (item) => item.person.id === authorId,
       );
-      if (conversation) {
-        if (conversation.lockedAt !== null) return;
-        openConversation({
-          id: conversation.id,
-          matchId: conversation.matchId,
-          person: conversation.person,
-        });
-      } else {
-        const newMatch = feed?.newMatches.find(
-          (item) => item.person.id === authorId,
-        );
-        if (!newMatch) return;
-        openConversation({
-          id: newMatch.conversationId,
-          matchId: newMatch.matchId,
-          person: newMatch.person,
-        });
+      if (conversation && conversation.lockedAt !== null) {
+        throw new Error("This conversation is locked.");
       }
-      setReplyTarget(null);
-      setPendingMomentReply(momentReply);
-      setDraft(message);
-      setIsMomentsPageVisible(false);
-      setInitialMomentAuthor(null);
-      setTimeout(() => composerInputRef.current?.focus(), 350);
+      const newMatch = feed?.newMatches.find(
+        (item) => item.person.id === authorId,
+      );
+      const conversationId = conversation?.id ?? newMatch?.conversationId;
+      if (!conversationId) {
+        throw new Error("This active conversation is no longer available.");
+      }
+      await sendConversationMessage(conversationId, message, momentReply);
+      void loadFeed(true);
     },
-    [feed, openConversation],
+    [feed, loadFeed],
   );
 
   const archiveConversation = useCallback(
@@ -1787,10 +1773,6 @@ export function ChatScreen({
     const text = draft.trim();
     if (!conversation || (!text && mediaDrafts.length === 0) || isSending)
       return;
-    const momentReply =
-      pendingMomentReply?.authorId === conversation.person.id
-        ? pendingMomentReply
-        : null;
     const replyText = replyTarget
       ? replyTarget.body.replace(/\s+/g, " ").trim().slice(0, 160)
       : null;
@@ -1819,14 +1801,12 @@ export function ChatScreen({
                 : `Uploading ${completed + 1} of ${total} attachments…`,
             );
           },
-          momentReply,
         );
         setMessages((current) => [...current, saved]);
         setDraft("");
         setMediaDrafts([]);
         setMediaSendFailed(false);
         setReplyTarget(null);
-        setPendingMomentReply(null);
         void loadMessages(conversation.id, false);
         void loadFeed(true);
       } catch (sendError) {
@@ -1864,7 +1844,6 @@ export function ChatScreen({
       replyQuote: replyTarget
         ? replyTarget.body.replace(/\s+/g, " ").trim().slice(0, 160)
         : null,
-      momentReply,
       reactions: [],
       attachment: null,
       attachments: [],
@@ -1877,11 +1856,7 @@ export function ChatScreen({
     };
     setMessages((current) => [...current, optimisticMessage]);
     try {
-      const saved = await sendConversationMessage(
-        conversation.id,
-        body,
-        momentReply,
-      );
+      const saved = await sendConversationMessage(conversation.id, body);
       setMessages((current) =>
         current.map((message) =>
           message.id === temporaryId ? saved : message,
@@ -1889,7 +1864,6 @@ export function ChatScreen({
       );
       void loadMessages(conversation.id, false);
       setReplyTarget(null);
-      setPendingMomentReply(null);
       void loadFeed(true);
     } catch (sendError) {
       setMessages((current) =>
@@ -1911,7 +1885,6 @@ export function ChatScreen({
     loadFeed,
     loadMessages,
     mediaDrafts,
-    pendingMomentReply,
     replyTarget,
     userId,
   ]);
@@ -2541,6 +2514,7 @@ export function ChatScreen({
                 imageWidth={48}
                 imageHeight={48}
                 imageMarginBottom={10}
+                loaderShown={false}
               />
             ) : (
               <Video color={CHAT_ACCENT} size={19} />
@@ -2697,6 +2671,7 @@ export function ChatScreen({
                 imageWidth={48}
                 imageHeight={48}
                 imageMarginBottom={10}
+                loaderShown={false}
               />
             </>
           ) : null}
@@ -3250,28 +3225,6 @@ export function ChatScreen({
                 </View>
               ))}
             </ScrollView>
-          </View>
-        ) : null}
-        {pendingMomentReply ? (
-          <View style={styles.replyComposerPreview}>
-            <View style={styles.replyComposerAccent} />
-            <View style={styles.replyComposerCopy}>
-              <Text style={styles.replyComposerLabel}>Replying to a Moment</Text>
-              <Text numberOfLines={1} style={styles.replyComposerText}>
-                {pendingMomentReply.mediaType === "text"
-                  ? pendingMomentReply.caption || "Text Moment"
-                  : pendingMomentReply.caption ||
-                    `${pendingMomentReply.mediaType === "video" ? "Video" : "Photo"} Moment`}
-              </Text>
-            </View>
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel="Cancel Moment reply"
-              onPress={() => setPendingMomentReply(null)}
-              style={styles.replyComposerClose}
-            >
-              <X color={colors.textSecondary} size={17} />
-            </Pressable>
           </View>
         ) : null}
         {replyTarget ? (
@@ -3905,6 +3858,7 @@ export function ChatScreen({
             imageWidth={40}
             imageHeight={40}
             imageMarginBottom={8}
+            loaderShown={false}
           />
         </View>
       ) : messageView === "locked" ? (
@@ -4549,6 +4503,8 @@ function ViewOnceSendPreview({
   onCancel: () => void;
   onSend: () => void;
 }) {
+  const insets = useSafeAreaInsets();
+
   return (
     <Modal
       visible
@@ -4559,12 +4515,16 @@ function ViewOnceSendPreview({
       <View
         style={[
           previewStyles.sendPreviewScreen,
-          { backgroundColor: colors.background },
+          {
+            backgroundColor: colors.background,
+            paddingTop: Math.max(54, insets.top + 18),
+            paddingBottom: Math.max(28, insets.bottom + 16),
+          },
         ]}
       >
         <View style={previewStyles.sendPreviewMedia}>
           {pending.kind === "image" ? (
-            <Image
+            <VeyraImage
               accessibilityLabel="Preview View Once photo"
               source={{ uri: pending.uri }}
               resizeMode="contain"
@@ -4581,7 +4541,15 @@ function ViewOnceSendPreview({
             />
           )}
         </View>
-        <View style={previewStyles.sendPreviewFooter}>
+        <View
+          style={[
+            previewStyles.sendPreviewFooter,
+            {
+              backgroundColor: colors.surface,
+              borderColor: colors.border,
+            },
+          ]}
+        >
           <Text
             style={[previewStyles.sendPreviewTitle, { color: colors.text }]}
           >
@@ -4658,6 +4626,8 @@ function VoiceRecordingPreview({
   onSend: () => void;
   onToggleViewOnce: (viewOnce: boolean) => void;
 }) {
+  const insets = useSafeAreaInsets();
+
   return (
     <Modal
       visible
@@ -4668,7 +4638,11 @@ function VoiceRecordingPreview({
       <View
         style={[
           previewStyles.voicePreviewScreen,
-          { backgroundColor: colors.background },
+          {
+            backgroundColor: colors.background,
+            paddingTop: Math.max(70, insets.top + 24),
+            paddingBottom: Math.max(28, insets.bottom + 16),
+          },
         ]}
       >
         <View style={previewStyles.voicePreviewContent}>
@@ -4772,7 +4746,10 @@ function VoiceRecordingPreview({
             onPress={onCancel}
             style={[
               previewStyles.sendPreviewButton,
-              { borderColor: colors.border },
+              {
+                borderColor: colors.border,
+                backgroundColor: colors.surface,
+              },
             ]}
           >
             <Text style={{ color: colors.text }}>Cancel</Text>
@@ -4783,7 +4760,10 @@ function VoiceRecordingPreview({
             onPress={onRetry}
             style={[
               previewStyles.sendPreviewButton,
-              { borderColor: colors.border },
+              {
+                borderColor: colors.border,
+                backgroundColor: colors.surface,
+              },
             ]}
           >
             <Text style={{ color: colors.text }}>Record again</Text>
@@ -4854,6 +4834,7 @@ function MediaDraftPreview({
   onClose: () => void;
   onSend: () => void;
 }) {
+  const insets = useSafeAreaInsets();
   const attachment = attachments[currentIndex];
   if (!attachment) return null;
 
@@ -4871,12 +4852,17 @@ function MediaDraftPreview({
           { backgroundColor: "#11121F" },
         ]}
       >
-        <View style={previewStyles.draftPreviewHeader}>
+        <View
+          style={[
+            previewStyles.draftPreviewHeader,
+            { paddingTop: insets.top + 8 },
+          ]}
+        >
           <Pressable
             accessibilityRole="button"
             accessibilityLabel="Close attachment preview"
             onPress={onClose}
-            style={previewStyles.closeButton}
+            style={previewStyles.draftPreviewHeaderButton}
           >
             <X color="#FFFFFF" size={24} />
           </Pressable>
@@ -4888,7 +4874,7 @@ function MediaDraftPreview({
             accessibilityLabel={`Remove attachment ${currentIndex + 1}`}
             disabled={isSending}
             onPress={onRemove}
-            style={previewStyles.closeButton}
+            style={previewStyles.draftPreviewHeaderButton}
           >
             <X color="#FFFFFF" size={22} />
           </Pressable>
@@ -4902,7 +4888,7 @@ function MediaDraftPreview({
             const item = attachments[index];
             if (!item) return null;
             return item.kind === "image" ? (
-              <Image
+              <VeyraImage
                 accessibilityLabel={`Attachment preview ${index + 1}`}
                 source={{ uri: item.uri }}
                 resizeMode="contain"
@@ -4924,7 +4910,10 @@ function MediaDraftPreview({
         <View
           style={[
             previewStyles.draftPreviewFooter,
-            { backgroundColor: colors.surface },
+            {
+              backgroundColor: colors.surface,
+              paddingBottom: Math.max(28, insets.bottom + 16),
+            },
           ]}
         >
           <TextInput
@@ -5342,6 +5331,8 @@ function AttachmentPreview({
   onClose: () => void;
   colors: SystemColors;
 }) {
+  const insets = useSafeAreaInsets();
+
   if (attachment.viewOnce) {
     return (
       <ProtectedAttachmentPreview attachment={attachment} onClose={onClose} />
@@ -5352,6 +5343,7 @@ function AttachmentPreview({
   const selectedIndex = gallery.length > 0 ? currentIndex : 0;
   const selectedAttachment = attachments[selectedIndex] ?? attachment;
   const canNavigate = attachments.length > 1;
+
   return (
     <Modal
       visible
@@ -5383,7 +5375,10 @@ function AttachmentPreview({
           <View
             style={[
               previewStyles.galleryCaption,
-              { backgroundColor: `${colors.background}E8` },
+              {
+                backgroundColor: `${colors.background}E8`,
+                paddingBottom: Math.max(28, insets.bottom + 14),
+              },
             ]}
           >
             <Text
@@ -5404,7 +5399,10 @@ function AttachmentPreview({
           accessibilityRole="button"
           accessibilityLabel="Close media"
           onPress={onClose}
-          style={previewStyles.closeButton}
+          style={[
+            previewStyles.closeButton,
+            { top: insets.top + 12, right: Math.max(18, insets.right + 12) },
+          ]}
         >
           <X color="#FFFFFF" size={24} />
         </Pressable>
@@ -5480,7 +5478,7 @@ function GalleryPreviewItem({
 }) {
   if (attachment.kind === "image") {
     return (
-      <Image
+      <VeyraImage
         accessibilityLabel="Shared image preview"
         source={{ uri: attachment.url }}
         resizeMode="contain"
@@ -5526,6 +5524,8 @@ function GalleryControls({
   total: number;
   onNavigate: (index: number) => void;
 }) {
+  const insets = useSafeAreaInsets();
+
   return (
     <>
       {currentIndex > 0 ? (
@@ -5533,7 +5533,11 @@ function GalleryControls({
           accessibilityRole="button"
           accessibilityLabel="Previous attachment"
           onPress={() => onNavigate(currentIndex - 1)}
-          style={[previewStyles.galleryArrow, previewStyles.galleryArrowLeft]}
+          style={[
+            previewStyles.galleryArrow,
+            previewStyles.galleryArrowLeft,
+            { left: Math.max(14, insets.left + 10) },
+          ]}
         >
           <ChevronLeft color="#FFFFFF" size={26} />
         </Pressable>
@@ -5543,14 +5547,18 @@ function GalleryControls({
           accessibilityRole="button"
           accessibilityLabel="Next attachment"
           onPress={() => onNavigate(currentIndex + 1)}
-          style={[previewStyles.galleryArrow, previewStyles.galleryArrowRight]}
+          style={[
+            previewStyles.galleryArrow,
+            previewStyles.galleryArrowRight,
+            { right: Math.max(14, insets.right + 10) },
+          ]}
         >
           <ChevronRight color="#FFFFFF" size={26} />
         </Pressable>
       ) : null}
       <View
         accessibilityLabel={`Attachment ${currentIndex + 1} of ${total}`}
-        style={previewStyles.galleryCounter}
+        style={[previewStyles.galleryCounter, { top: insets.top + 12 }]}
       >
         <Text style={previewStyles.galleryCounterText}>
           {currentIndex + 1} / {total}
@@ -5569,6 +5577,7 @@ function ProtectedAttachmentPreview({
 }) {
   const [screenshotDetected, setScreenshotDetected] = useState(false);
   const [captureProtectionMessage, setCaptureProtectionMessage] = useState("");
+  const insets = useSafeAreaInsets();
 
   useEffect(() => {
     const appStateSubscription = AppState.addEventListener(
@@ -5612,7 +5621,7 @@ function ProtectedAttachmentPreview({
     >
       <View style={previewStyles.screen}>
         {attachment.kind === "image" ? (
-          <Image
+          <VeyraImage
             accessibilityLabel="View Once photo"
             source={{ uri: attachment.localUri ?? attachment.url }}
             resizeMode="contain"
@@ -5630,7 +5639,12 @@ function ProtectedAttachmentPreview({
           />
         )}
         {screenshotDetected || captureProtectionMessage ? (
-          <Text style={previewStyles.captureNotice}>
+          <Text
+            style={[
+              previewStyles.captureNotice,
+              { bottom: Math.max(36, insets.bottom + 22) },
+            ]}
+          >
             {screenshotDetected
               ? "A screenshot was detected. External cameras cannot be prevented."
               : captureProtectionMessage}
@@ -5640,7 +5654,10 @@ function ProtectedAttachmentPreview({
           accessibilityRole="button"
           accessibilityLabel="Close View Once media"
           onPress={onClose}
-          style={previewStyles.closeButton}
+          style={[
+            previewStyles.closeButton,
+            { top: insets.top + 12, right: Math.max(18, insets.right + 12) },
+          ]}
         >
           <X color="#FFFFFF" size={24} />
         </Pressable>
@@ -6094,8 +6111,15 @@ const previewStyles = StyleSheet.create({
     alignItems: "center",
     justifyContent: "space-between",
     paddingHorizontal: 16,
-    paddingTop: 48,
     paddingBottom: 8,
+  },
+  draftPreviewHeaderButton: {
+    width: 44,
+    height: 44,
+    alignItems: "center",
+    justifyContent: "center",
+    borderRadius: 22,
+    backgroundColor: "rgba(0,0,0,0.55)",
   },
   draftPreviewCount: {
     color: "#FFFFFF",
@@ -6238,6 +6262,8 @@ const previewStyles = StyleSheet.create({
   sendPreviewFooter: {
     paddingHorizontal: 22,
     paddingTop: 18,
+    paddingBottom: 12,
+    borderTopWidth: StyleSheet.hairlineWidth,
     gap: 10,
   },
   sendPreviewTitle: {
@@ -6405,6 +6431,7 @@ function LockChatsPinModal({
   const [pinVisible, setPinVisible] = useState(false);
   const [confirmationVisible, setConfirmationVisible] = useState(false);
   const [validationError, setValidationError] = useState("");
+  const insets = useSafeAreaInsets();
 
   useEffect(() => {
     if (!visible) {
@@ -6446,10 +6473,29 @@ function LockChatsPinModal({
       animationType="fade"
       onRequestClose={onCancel}
     >
-      <View style={styles.modalBackdrop}>
-        <View style={styles.safetyModal}>
-          <Text style={styles.safetyTitle}>{title}</Text>
-          <Text style={styles.safetyCopy}>{description}</Text>
+      <View
+        style={[
+          styles.modalBackdrop,
+          {
+            paddingTop: Math.max(22, insets.top + 16),
+            paddingBottom: Math.max(22, insets.bottom + 16),
+          },
+        ]}
+      >
+        <ScrollView
+          accessibilityViewIsModal
+          keyboardShouldPersistTaps="handled"
+          showsVerticalScrollIndicator={false}
+          style={styles.safetyModal}
+          contentContainerStyle={styles.safetyModalContent}
+        >
+          <View style={styles.safetyHeader}>
+            <View style={styles.safetyHeaderIcon}>
+              <LockKeyhole color={CHAT_ACCENT} size={23} />
+            </View>
+            <Text style={styles.safetyTitle}>{title}</Text>
+            <Text style={styles.safetyCopy}>{description}</Text>
+          </View>
           {reset ? (
             <View style={styles.pinInputWrap}>
               <TextInput
@@ -6583,7 +6629,7 @@ function LockChatsPinModal({
           >
             <Text style={styles.modalCancelText}>Cancel</Text>
           </Pressable>
-        </View>
+        </ScrollView>
       </View>
     </Modal>
   );
@@ -6634,6 +6680,18 @@ function SafetyModal({
           : action === "block"
             ? "They won’t be able to message you or see you in discovery."
             : "This ends the match and closes your conversation.";
+  const insets = useSafeAreaInsets();
+  const actionIcon =
+    action === "menu" ? (
+      <ShieldCheck color={CHAT_ACCENT} size={24} />
+    ) : action === "block" ? (
+      <Ban color={colors.error} size={23} />
+    ) : action === "unmatch" ? (
+      <HeartCrack color={colors.error} size={23} />
+    ) : (
+      <Flag color={CHAT_ACCENT} size={23} />
+    );
+
   return (
     <Modal
       visible={action !== null}
@@ -6641,22 +6699,27 @@ function SafetyModal({
       animationType="fade"
       onRequestClose={() => setAction(null)}
     >
-      <View style={styles.modalBackdrop}>
-        <View style={styles.safetyModal}>
-          {action === "menu" ? (
-            <View style={styles.safetyHeader}>
-              <View style={styles.safetyHeaderIcon}>
-                <ShieldCheck color={CHAT_ACCENT} size={24} />
-              </View>
-              <Text style={styles.safetyTitle}>{title}</Text>
-              <Text style={styles.safetyCopy}>{copy}</Text>
-            </View>
-          ) : (
-            <>
-              <Text style={styles.safetyTitle}>{title}</Text>
-              <Text style={styles.safetyCopy}>{copy}</Text>
-            </>
-          )}
+      <View
+        style={[
+          styles.modalBackdrop,
+          {
+            paddingTop: Math.max(22, insets.top + 16),
+            paddingBottom: Math.max(22, insets.bottom + 16),
+          },
+        ]}
+      >
+        <ScrollView
+          accessibilityViewIsModal
+          keyboardShouldPersistTaps="handled"
+          showsVerticalScrollIndicator={false}
+          style={styles.safetyModal}
+          contentContainerStyle={styles.safetyModalContent}
+        >
+          <View style={styles.safetyHeader}>
+            <View style={styles.safetyHeaderIcon}>{actionIcon}</View>
+            <Text style={styles.safetyTitle}>{title}</Text>
+            <Text style={styles.safetyCopy}>{copy}</Text>
+          </View>
           {action === "menu" ? (
             <Pressable
               accessibilityRole="button"
@@ -6768,7 +6831,19 @@ function SafetyModal({
                     selected: reportReason === reason.value,
                   }}
                   onPress={() => setReportReason(reason.value)}
-                  style={styles.reportReason}
+                  style={[
+                    styles.reportReason,
+                    {
+                      backgroundColor:
+                        reportReason === reason.value
+                          ? colors.surfaceSecondary
+                          : colors.background,
+                      borderColor:
+                        reportReason === reason.value
+                          ? CHAT_ACCENT
+                          : colors.border,
+                    },
+                  ]}
                 >
                   <Text
                     style={[
@@ -6821,7 +6896,7 @@ function SafetyModal({
               {action === "menu" ? "Close" : "Cancel"}
             </Text>
           </Pressable>
-        </View>
+        </ScrollView>
       </View>
     </Modal>
   );
@@ -6855,6 +6930,7 @@ function MessageActionMenu({
   const [page, setPage] = useState<
     "actions" | "reactions" | "delete" | "deleteForEveryone"
   >("actions");
+  const insets = useSafeAreaInsets();
   useEffect(() => setPage("actions"), [message]);
 
   return (
@@ -6864,7 +6940,12 @@ function MessageActionMenu({
       animationType="fade"
       onRequestClose={onClose}
     >
-      <View style={styles.messageActionBackdrop}>
+      <View
+        style={[
+          styles.messageActionBackdrop,
+          { paddingBottom: Math.max(12, insets.bottom + 8) },
+        ]}
+      >
         <Pressable
           accessibilityRole="button"
           accessibilityLabel="Close message actions"
@@ -7127,6 +7208,8 @@ function AttachmentActionMenu({
   onChooseLibrary: () => void;
   onChooseCamera: () => void;
 }) {
+  const insets = useSafeAreaInsets();
+
   return (
     <Modal
       visible={visible}
@@ -7134,7 +7217,12 @@ function AttachmentActionMenu({
       animationType="fade"
       onRequestClose={onClose}
     >
-      <View style={styles.messageActionBackdrop}>
+      <View
+        style={[
+          styles.messageActionBackdrop,
+          { paddingBottom: Math.max(12, insets.bottom + 8) },
+        ]}
+      >
         <Pressable
           accessibilityRole="button"
           accessibilityLabel="Close attachment options"
@@ -7244,6 +7332,8 @@ function ProfileModal({
   styles: ChatStyles;
   onClose: () => void;
 }) {
+  const insets = useSafeAreaInsets();
+
   return (
     <Modal
       visible={person !== null}
@@ -7251,8 +7341,22 @@ function ProfileModal({
       animationType="slide"
       onRequestClose={onClose}
     >
-      <View style={styles.profileModalBackdrop}>
-        <View style={styles.profileModal}>
+      <View
+        style={[
+          styles.profileModalBackdrop,
+          { paddingTop: Math.max(32, insets.top + 12) },
+        ]}
+      >
+        <View
+          accessibilityViewIsModal
+          style={[
+            styles.profileModal,
+            {
+              maxHeight:
+                Dimensions.get("window").height - Math.max(32, insets.top + 12),
+            },
+          ]}
+        >
           {person ? (
             <>
               <ProfilePhotoGallery
@@ -7280,7 +7384,10 @@ function ProfileModal({
                     accessibilityRole="button"
                     accessibilityLabel="Close profile"
                     onPress={onClose}
-                    style={styles.profileCloseButton}
+                    style={[
+                      styles.profileCloseButton,
+                      { top: Math.max(16, insets.top + 10) },
+                    ]}
                   >
                     <X color="#FFFFFF" size={22} />
                   </Pressable>
@@ -7304,7 +7411,10 @@ function ProfileModal({
               </View>
               <ScrollView
                 style={styles.profileDetailsScroll}
-                contentContainerStyle={styles.profileDetails}
+                contentContainerStyle={[
+                  styles.profileDetails,
+                  { paddingBottom: Math.max(26, insets.bottom + 16) },
+                ]}
                 showsVerticalScrollIndicator={false}
               >
                 <View style={styles.profileStatusRow}>
@@ -8718,6 +8828,7 @@ const createStyles = (colors: SystemColors) =>
       alignItems: "center",
       justifyContent: "center",
       paddingHorizontal: 22,
+      paddingVertical: 22,
       backgroundColor: "rgba(0,0,0,0.68)",
     },
     profileModalBackdrop: {
@@ -8739,9 +8850,9 @@ const createStyles = (colors: SystemColors) =>
       alignSelf: "center",
       paddingHorizontal: 15,
       paddingTop: 10,
-      paddingBottom: 14,
+      paddingBottom: 16,
       borderWidth: 1,
-      borderRadius: 24,
+      borderRadius: 26,
       elevation: 12,
       shadowColor: "#170D1D",
       shadowOffset: { width: 0, height: 10 },
@@ -8845,16 +8956,21 @@ const createStyles = (colors: SystemColors) =>
     safetyModal: {
       width: "100%",
       maxWidth: 420,
-      padding: 20,
+      maxHeight: "90%",
+      flexGrow: 0,
+      flexShrink: 1,
       borderWidth: 1,
       borderColor: colors.border,
-      borderRadius: 26,
+      borderRadius: 28,
       backgroundColor: colors.surface,
       elevation: 12,
       shadowColor: "#170D1D",
       shadowOffset: { width: 0, height: 12 },
       shadowOpacity: 0.18,
       shadowRadius: 24,
+    },
+    safetyModalContent: {
+      padding: 22,
     },
     safetyHeader: {
       alignItems: "center",
@@ -9037,7 +9153,13 @@ const createStyles = (colors: SystemColors) =>
       lineHeight: 15,
     },
     reportReason: {
+      minHeight: 44,
+      justifyContent: "center",
+      paddingHorizontal: 12,
       paddingVertical: 9,
+      marginTop: 6,
+      borderWidth: 1,
+      borderRadius: 14,
     },
     reportSelected: {
       color: CHAT_ACCENT,
@@ -9068,6 +9190,8 @@ const createStyles = (colors: SystemColors) =>
       maxWidth: 520,
       maxHeight: "90%",
       alignSelf: "center",
+      borderWidth: StyleSheet.hairlineWidth,
+      borderColor: colors.border,
       borderTopLeftRadius: 24,
       borderTopRightRadius: 24,
       backgroundColor: colors.surface,

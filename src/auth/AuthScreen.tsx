@@ -1,8 +1,10 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import {
+  AccessibilityInfo,
+  Animated,
   Dimensions,
+  Easing,
   Image,
-  ImageBackground,
   KeyboardAvoidingView,
   Platform,
   Pressable,
@@ -11,9 +13,11 @@ import {
   Text,
   TextInput,
   View,
+  useWindowDimensions,
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { StatusBar } from "expo-status-bar";
+import Constants from "expo-constants";
 import { LinearGradient } from "expo-linear-gradient";
 import * as AppleAuthentication from "expo-apple-authentication";
 import * as Crypto from "expo-crypto";
@@ -25,16 +29,25 @@ import { BirthdayField } from "./BirthdayField";
 import { isAdultBirthday } from "../data/localProfile";
 import { brandColors, systemColors } from "../systemColors";
 import VeyraLoader from "../reusables/VeyraLoader";
+import VeyraImage from "../reusables/VeyraImage";
+import { FloatingLoveParticles } from "./FloatingLoveParticles";
 
 WebBrowser.maybeCompleteAuthSession();
 
-const SCREEN_HEIGHT = Dimensions.get("screen").height;
+const SCREEN_WIDTH = Dimensions.get("window").width;
+type ScreenAuthMode = AuthFormMode | "local-staff-sign-up";
 
 type Props = {
   error?: string;
   notice?: string;
+  localStaffSignupEnabled: boolean;
   onGoogle: (idToken: string) => Promise<void>;
   onApple: (identityToken: string, rawNonce: string) => Promise<void>;
+  onLocalStaffSignup: (
+    email: string,
+    password: string,
+    fullName: string,
+  ) => Promise<void>;
   onEmail: (
     email: string,
     password: string,
@@ -48,14 +61,18 @@ type Props = {
 export function AuthScreen({
   error: externalError,
   notice: externalNotice,
+  localStaffSignupEnabled,
   onGoogle,
   onApple,
+  onLocalStaffSignup,
   onEmail,
   onResetPassword,
   onResendConfirmation,
 }: Props) {
-  const [mode, setMode] = useState<AuthFormMode>("sign-in");
+  const { height: windowHeight } = useWindowDimensions();
+  const [mode, setMode] = useState<ScreenAuthMode>("sign-in");
   const [showEmailForm, setShowEmailForm] = useState(false);
+  const [fullName, setFullName] = useState("");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [birthday, setBirthday] = useState("");
@@ -65,7 +82,23 @@ export function AuthScreen({
   const [notice, setNotice] = useState("");
   const [canResendConfirmation, setCanResendConfirmation] = useState(false);
   const [appleAvailable, setAppleAvailable] = useState(false);
+  const [reduceMotion, setReduceMotion] = useState(false);
+  const [landingReady, setLandingReady] = useState(false);
   const processingResponse = useRef(false);
+  const entranceStarted = useRef(false);
+  const backgroundOpacity = useRef(new Animated.Value(0)).current;
+  const logoOpacity = useRef(new Animated.Value(0)).current;
+  const logoScale = useRef(new Animated.Value(0.94)).current;
+  const logoGlowOpacity = useRef(new Animated.Value(0)).current;
+  const taglineOpacity = useRef(new Animated.Value(0)).current;
+  const taglineTranslateY = useRef(new Animated.Value(10)).current;
+  const actionsOpacity = useRef(new Animated.Value(0)).current;
+  const actionsTranslateY = useRef(new Animated.Value(12)).current;
+  const signupShimmerX = useRef(new Animated.Value(-90)).current;
+  const eyebrowPulseProgress = useRef(new Animated.Value(0)).current;
+  const signupScale = useRef(new Animated.Value(1)).current;
+  const entranceAnimation = useRef<Animated.CompositeAnimation | null>(null);
+  const ambientAnimation = useRef<Animated.CompositeAnimation | null>(null);
 
   const [googleRequest, googleResponse, promptGoogle] =
     Google.useIdTokenAuthRequest(
@@ -90,6 +123,233 @@ export function AuthScreen({
       : Platform.OS === "android"
         ? Boolean(process.env.EXPO_PUBLIC_GOOGLE_ANDROID_CLIENT_ID)
         : Boolean(process.env.EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID);
+
+  useEffect(() => {
+    let active = true;
+    let reducedMotionEnabled = false;
+    let entranceComplete = false;
+
+    const stopAmbient = () => {
+      ambientAnimation.current?.stop();
+      ambientAnimation.current = null;
+    };
+
+    const startAmbient = () => {
+      if (reducedMotionEnabled || ambientAnimation.current) return;
+      const useNativeDriver = Platform.OS !== "web";
+      const logoBreathing = Animated.loop(
+        Animated.sequence([
+          Animated.timing(logoScale, {
+            toValue: 1.012,
+            duration: 2800,
+            easing: Easing.inOut(Easing.sin),
+            useNativeDriver,
+          }),
+          Animated.timing(logoScale, {
+            toValue: 1,
+            duration: 2800,
+            easing: Easing.inOut(Easing.sin),
+            useNativeDriver,
+          }),
+        ]),
+      );
+      const glowBreathing = Animated.loop(
+        Animated.sequence([
+          Animated.timing(logoGlowOpacity, {
+            toValue: 0.74,
+            duration: 3100,
+            easing: Easing.inOut(Easing.sin),
+            useNativeDriver,
+          }),
+          Animated.timing(logoGlowOpacity, {
+            toValue: 0.48,
+            duration: 3100,
+            easing: Easing.inOut(Easing.sin),
+            useNativeDriver,
+          }),
+        ]),
+      );
+      const signupHighlight = Animated.loop(
+        Animated.sequence([
+          Animated.delay(6500),
+          Animated.timing(signupShimmerX, {
+            toValue: SCREEN_WIDTH + 90,
+            duration: 1150,
+            easing: Easing.inOut(Easing.quad),
+            useNativeDriver,
+          }),
+          Animated.timing(signupShimmerX, {
+            toValue: -90,
+            duration: 1,
+            useNativeDriver,
+          }),
+        ]),
+      );
+      const eyebrowPulse = Animated.loop(
+        Animated.sequence([
+          Animated.timing(eyebrowPulseProgress, {
+            toValue: 1,
+            duration: 1600,
+            easing: Easing.linear,
+            useNativeDriver,
+          }),
+          Animated.timing(eyebrowPulseProgress, {
+            toValue: 0,
+            duration: 1600,
+            easing: Easing.linear,
+            useNativeDriver,
+          }),
+        ]),
+        { iterations: -1, resetBeforeIteration: false },
+      );
+      ambientAnimation.current = Animated.parallel([
+        logoBreathing,
+        glowBreathing,
+        signupHighlight,
+        eyebrowPulse,
+      ]);
+      ambientAnimation.current.start();
+    };
+
+    const finishEntranceImmediately = () => {
+      entranceAnimation.current?.stop();
+      entranceAnimation.current = null;
+      stopAmbient();
+      backgroundOpacity.setValue(1);
+      logoOpacity.setValue(1);
+      logoScale.setValue(1);
+      logoGlowOpacity.setValue(0.58);
+      taglineOpacity.setValue(1);
+      taglineTranslateY.setValue(0);
+      actionsOpacity.setValue(1);
+      actionsTranslateY.setValue(0);
+      signupShimmerX.setValue(-90);
+      eyebrowPulseProgress.setValue(0);
+      entranceComplete = true;
+      entranceStarted.current = true;
+      setLandingReady(true);
+    };
+
+    const startEntrance = () => {
+      if (entranceStarted.current) {
+        if (entranceComplete) startAmbient();
+        return;
+      }
+      entranceStarted.current = true;
+      const useNativeDriver = Platform.OS !== "web";
+      const entrance = Animated.sequence([
+        Animated.timing(backgroundOpacity, {
+          toValue: 1,
+          duration: 650,
+          easing: Easing.out(Easing.quad),
+          useNativeDriver,
+        }),
+        Animated.parallel([
+          Animated.timing(logoOpacity, {
+            toValue: 1,
+            duration: 560,
+            easing: Easing.out(Easing.quad),
+            useNativeDriver,
+          }),
+          Animated.timing(logoScale, {
+            toValue: 1,
+            duration: 620,
+            easing: Easing.out(Easing.back(1.05)),
+            useNativeDriver,
+          }),
+          Animated.timing(logoGlowOpacity, {
+            toValue: 0.58,
+            duration: 740,
+            easing: Easing.out(Easing.quad),
+            useNativeDriver,
+          }),
+        ]),
+        Animated.parallel([
+          Animated.timing(taglineOpacity, {
+            toValue: 1,
+            duration: 520,
+            easing: Easing.out(Easing.quad),
+            useNativeDriver,
+          }),
+          Animated.timing(taglineTranslateY, {
+            toValue: 0,
+            duration: 520,
+            easing: Easing.out(Easing.quad),
+            useNativeDriver,
+          }),
+        ]),
+        Animated.parallel([
+          Animated.timing(actionsOpacity, {
+            toValue: 1,
+            duration: 480,
+            easing: Easing.out(Easing.quad),
+            useNativeDriver,
+          }),
+          Animated.timing(actionsTranslateY, {
+            toValue: 0,
+            duration: 480,
+            easing: Easing.out(Easing.quad),
+            useNativeDriver,
+          }),
+        ]),
+      ]);
+      entranceAnimation.current = entrance;
+      entrance.start(({ finished }) => {
+        if (!active || !finished) return;
+        entranceAnimation.current = null;
+        entranceComplete = true;
+        setLandingReady(true);
+        startAmbient();
+      });
+    };
+
+    const applyMotionPreference = (enabled: boolean) => {
+      if (!active) return;
+      reducedMotionEnabled = enabled;
+      setReduceMotion(enabled);
+      if (enabled) {
+        finishEntranceImmediately();
+      } else {
+        startEntrance();
+      }
+    };
+
+    const subscription = AccessibilityInfo.addEventListener(
+      "reduceMotionChanged",
+      applyMotionPreference,
+    );
+    void AccessibilityInfo.isReduceMotionEnabled()
+      .then(applyMotionPreference)
+      .catch(() => applyMotionPreference(false));
+
+    return () => {
+      active = false;
+      subscription.remove();
+      entranceAnimation.current?.stop();
+      stopAmbient();
+      backgroundOpacity.stopAnimation();
+      logoOpacity.stopAnimation();
+      logoScale.stopAnimation();
+      logoGlowOpacity.stopAnimation();
+      taglineOpacity.stopAnimation();
+      taglineTranslateY.stopAnimation();
+      actionsOpacity.stopAnimation();
+      actionsTranslateY.stopAnimation();
+      signupShimmerX.stopAnimation();
+      eyebrowPulseProgress.stopAnimation();
+    };
+  }, [
+    actionsOpacity,
+    actionsTranslateY,
+    backgroundOpacity,
+    logoGlowOpacity,
+    logoOpacity,
+    logoScale,
+    signupShimmerX,
+    eyebrowPulseProgress,
+    taglineOpacity,
+    taglineTranslateY,
+  ]);
 
   useEffect(() => {
     if (googleRequest) {
@@ -162,6 +422,18 @@ export function AuthScreen({
       setError("Enter your email and password to continue.");
       return;
     }
+    if (mode === "local-staff-sign-up") {
+      if (!fullName.trim() || fullName.trim().length > 120) {
+        setError("Enter a name of 1 to 120 characters.");
+        return;
+      }
+      if (password.length < 8) {
+        setError("Choose a password with at least 8 characters.");
+        return;
+      }
+      void run(() => onLocalStaffSignup(email.trim(), password, fullName));
+      return;
+    }
     if (mode === "sign-up" && !isAdultBirthday(birthday)) {
       setError(
         "VEYRA is for adults 18 and older. Choose a birthday showing that you’re at least 18.",
@@ -178,7 +450,7 @@ export function AuthScreen({
         password,
         mode,
         mode === "sign-up" ? birthday : null,
-      )
+      ),
     );
   };
 
@@ -231,47 +503,76 @@ export function AuthScreen({
   };
 
   const showError = error || externalError;
+  const compactLanding = windowHeight < 760;
+  const appVersion = Constants.expoConfig?.version ?? "1.0.0";
+  const eyebrowDotOpacity = eyebrowPulseProgress.interpolate({
+    inputRange: [0, 1],
+    outputRange: [0.55, 0.98],
+  });
+  const eyebrowDotScale = eyebrowPulseProgress.interpolate({
+    inputRange: [0, 1],
+    outputRange: [0.88, 1.14],
+  });
+  const eyebrowOtherDotOpacity = eyebrowPulseProgress.interpolate({
+    inputRange: [0, 1],
+    outputRange: [0.98, 0.55],
+  });
+  const eyebrowOtherDotScale = eyebrowPulseProgress.interpolate({
+    inputRange: [0, 1],
+    outputRange: [1.14, 0.88],
+  });
 
   return (
     <SafeAreaView style={styles.safeArea}>
       <StatusBar style="light" />
-      <ImageBackground
-        source={{
-          uri: "https://images.unsplash.com/photo-1516589178581-6cd7833ae3b2?auto=format&fit=crop&w=1200&q=88",
-        }}
-        resizeMode="cover"
-        style={[styles.background, { height: SCREEN_HEIGHT }]}
+      <Animated.View
         pointerEvents="none"
+        style={[
+          styles.background,
+          { height: windowHeight, opacity: backgroundOpacity },
+        ]}
       >
-        <View
-          style={[styles.photoShade, showEmailForm && styles.photoShadeForm]}
-        />
-        {!showEmailForm ? (
+        <VeyraImage
+          source={{
+            uri: "https://images.unsplash.com/photo-1516589178581-6cd7833ae3b2?auto=format&fit=crop&w=1200&q=88",
+          }}
+          resizeMode="cover"
+          style={styles.backgroundImage}
+        >
+          <View
+            style={[styles.photoShade, showEmailForm && styles.photoShadeForm]}
+          />
+          {!showEmailForm ? (
+            <LinearGradient
+              colors={[
+                "rgba(10, 8, 8, 0)",
+                "rgba(10, 8, 8, 0.58)",
+                "rgba(10, 8, 8, 0)",
+              ]}
+              locations={[0, 0.48, 1]}
+              start={{ x: 0.5, y: 0 }}
+              end={{ x: 0.5, y: 1 }}
+              style={styles.topFade}
+            />
+          ) : null}
+
           <LinearGradient
             colors={[
-              "rgba(10, 8, 8, 0)",
-              "rgba(10, 8, 8, 0.58)",
-              "rgba(10, 8, 8, 0)",
+              "rgba(247, 240, 240, 0)",
+              "rgba(72, 2, 162, 0.9)",
+              brandColors.magenta,
             ]}
             locations={[0, 0.48, 1]}
             start={{ x: 0.5, y: 0 }}
             end={{ x: 0.5, y: 1 }}
-            style={styles.topFade}
+            style={styles.bottomGlow}
           />
-        ) : null}
-
-        <LinearGradient
-          colors={[
-            "rgba(247, 240, 240, 0)",
-            "rgba(72, 2, 162, 0.9)",
-            brandColors.magenta,
-          ]}
-          locations={[0, 0.48, 1]}
-          start={{ x: 0.5, y: 0 }}
-          end={{ x: 0.5, y: 1 }}
-          style={styles.bottomGlow}
-        />
-      </ImageBackground>
+        </VeyraImage>
+      </Animated.View>
+      <FloatingLoveParticles
+        animate={landingReady && !reduceMotion && !showEmailForm}
+        visible={landingReady && !showEmailForm}
+      />
 
       <KeyboardAvoidingView
         style={styles.keyboard}
@@ -279,7 +580,17 @@ export function AuthScreen({
       >
         <ScrollView
           contentContainerStyle={
-            showEmailForm ? styles.formContent : styles.landingContent
+            showEmailForm
+              ? styles.formContent
+              : [
+                  styles.landingContent,
+                  {
+                    paddingTop: compactLanding
+                      ? Math.max(54, windowHeight * 0.09)
+                      : Math.min(140, windowHeight * 0.16),
+                    paddingHorizontal: SCREEN_WIDTH < 360 ? 22 : 30,
+                  },
+                ]
           }
           keyboardShouldPersistTaps="handled"
         >
@@ -308,17 +619,42 @@ export function AuthScreen({
               <View style={styles.formHero}>
                 <Text style={styles.eyebrow}>MEET WITH INTENTION</Text>
                 <Text style={styles.formTitle}>
-                  {mode === "sign-up"
-                    ? "Your story starts here."
-                    : "Welcome back."}
+                  {mode === "local-staff-sign-up"
+                    ? "Create a local staff test account."
+                    : mode === "sign-up"
+                      ? "Your story starts here."
+                      : "Welcome back."}
                 </Text>
                 <Text style={styles.formSubtitle}>
-                  {mode === "sign-up"
-                    ? "Create your account. Your next chapter is waiting."
-                    : "Sign in to pick up where your story left off."}
+                  {mode === "local-staff-sign-up"
+                    ? "This one-time local bootstrap creates the first staff account."
+                    : mode === "sign-up"
+                      ? "Create your account. Your next chapter is waiting."
+                      : "Sign in to pick up where your story left off."}
                 </Text>
               </View>
               <View style={styles.form}>
+                {mode === "local-staff-sign-up" ? (
+                  <>
+                    <Text style={styles.inputLabel}>FULL NAME</Text>
+                    <TextInput
+                      accessibilityLabel="Full name"
+                      autoCapitalize="words"
+                      autoComplete="name"
+                      maxLength={120}
+                      onChangeText={setFullName}
+                      placeholder="Your name"
+                      placeholderTextColor="#C3B7B8"
+                      style={styles.input}
+                      value={fullName}
+                    />
+                    <Text style={styles.localStaffNotice}>
+                      Local Supabase only. The first staff account receives the
+                      Super Admin role; subsequent signups cannot bootstrap
+                      staff access.
+                    </Text>
+                  </>
+                ) : null}
                 <Text style={styles.inputLabel}>EMAIL ADDRESS</Text>
                 <TextInput
                   accessibilityLabel="Email address"
@@ -340,7 +676,7 @@ export function AuthScreen({
                     accessibilityLabel="Password"
                     autoCapitalize="none"
                     autoComplete={
-                      mode === "sign-up" ? "new-password" : "current-password"
+                      mode === "sign-in" ? "current-password" : "new-password"
                     }
                     onChangeText={setPassword}
                     onSubmitEditing={submitEmail}
@@ -390,7 +726,13 @@ export function AuthScreen({
                 ) : null}
                 <PrimaryButton
                   disabled={isBusy}
-                  label={mode === "sign-up" ? "Sign Up" : "Login with Email"}
+                  label={
+                    mode === "local-staff-sign-up"
+                      ? "Create local staff account"
+                      : mode === "sign-up"
+                        ? "Sign Up"
+                        : "Login with Email"
+                  }
                   loading={isBusy}
                   onPress={submitEmail}
                 />
@@ -416,26 +758,87 @@ export function AuthScreen({
             </>
           ) : (
             <>
-              <View style={styles.landingHero}>
-                <View style={styles.heroEyebrow}>
-                  <View style={styles.heroEyebrowDot} />
-                  <Text style={styles.welcomeText}>
-                    A MORE INTENTIONAL WAY TO MEET
-                  </Text>
-                  <View style={styles.heroEyebrowDot} />
-                </View>
-                <Image
-                  accessibilityLabel="VEYRA"
-                  accessible
-                  resizeMode="contain"
-                  source={require("../../assets/VeyraLogo.png")}
-                  style={styles.welcomeLogo}
-                />
-                <View style={styles.heroAccent} />
-                <Text style={styles.tagline}>For lives already built.</Text>
+              <View style={styles.landingHeroGroup}>
+                <Animated.View
+                  style={[
+                    styles.landingHero,
+                    { opacity: logoOpacity, transform: [{ scale: logoScale }] },
+                  ]}
+                >
+                  <Animated.View
+                    pointerEvents="none"
+                    style={[styles.logoGlow, { opacity: logoGlowOpacity }]}
+                  />
+                  <View
+                    style={[
+                      styles.heroEyebrow,
+                      compactLanding && styles.compactHeroEyebrow,
+                    ]}
+                  >
+                    <Animated.View
+                      style={[
+                        styles.heroEyebrowDot,
+                        {
+                          opacity: eyebrowDotOpacity,
+                          transform: [{ scale: eyebrowDotScale }],
+                        },
+                      ]}
+                    />
+                    <Text
+                      style={[
+                        styles.welcomeText,
+                        compactLanding && styles.compactWelcomeText,
+                      ]}
+                    >
+                      A MORE INTENTIONAL WAY TO MEET
+                    </Text>
+                    <Animated.View
+                      style={[
+                        styles.heroEyebrowDot,
+                        {
+                          opacity: eyebrowOtherDotOpacity,
+                          transform: [{ scale: eyebrowOtherDotScale }],
+                        },
+                      ]}
+                    />
+                  </View>
+                  <Image
+                    accessibilityLabel="VEYRA"
+                    accessible
+                    resizeMode="contain"
+                    source={require("../../assets/VeyraLogo.png")}
+                    style={[
+                      styles.welcomeLogo,
+                      compactLanding && styles.compactWelcomeLogo,
+                    ]}
+                  />
+                  <View style={styles.heroAccent} />
+                </Animated.View>
+                <Animated.Text
+                  style={[
+                    styles.tagline,
+                    compactLanding && styles.compactTagline,
+                    {
+                      opacity: taglineOpacity,
+                      transform: [{ translateY: taglineTranslateY }],
+                    },
+                  ]}
+                >
+                  For lives already built.
+                </Animated.Text>
               </View>
 
-              <View style={styles.landingActions}>
+              <Animated.View
+                pointerEvents={landingReady ? "box-none" : "none"}
+                style={[
+                  styles.landingActions,
+                  compactLanding && styles.compactLandingActions,
+                  {
+                    opacity: actionsOpacity,
+                    transform: [{ translateY: actionsTranslateY }],
+                  },
+                ]}
+              >
                 {/* <PrimaryButton
                   disabled={isBusy}
                   label="Login with Google"
@@ -467,15 +870,17 @@ export function AuthScreen({
                 /> */}
                 {Platform.OS === "ios" && appleAvailable ? (
                   <SecondaryButton
-                    disabled={isBusy}
+                    disabled={isBusy || !landingReady}
                     label="Login with Apple Account"
+                    reducedMotion={reduceMotion}
                     onPress={continueWithApple}
                     leading={<Text style={styles.appleMark}></Text>}
                   />
                 ) : null}
                 <SecondaryButton
-                  disabled={isBusy}
+                  disabled={isBusy || !landingReady}
                   label="Login with Email"
+                  reducedMotion={reduceMotion}
                   onPress={() => {
                     setMode("sign-in");
                     setShowEmailForm(true);
@@ -484,31 +889,99 @@ export function AuthScreen({
                   }}
                   leading={null}
                 />
-              </View>
+              </Animated.View>
 
-              <View style={styles.landingFooter}>
-                <Text style={styles.adultsOnlyNotice}>
-                  18+ ONLY · A DATING PLATFORM FOR ADULTS
-                </Text>
-                <Text style={styles.signupPrompt}>
-                  You don't have an account?
-                </Text>
-                <Pressable
-                  accessibilityRole="button"
-                  onPress={() => {
-                    setMode("sign-up");
-                    setShowEmailForm(true);
-                    setError("");
-                    setNotice("");
-                  }}
-                  style={({ pressed }) => [
-                    styles.signupButton,
-                    pressed && styles.pressed,
+              <Animated.View
+                pointerEvents={landingReady ? "box-none" : "none"}
+                style={[
+                  styles.landingFooter,
+                  {
+                    opacity: actionsOpacity,
+                    transform: [{ translateY: actionsTranslateY }],
+                  },
+                ]}
+              >
+                <Text
+                  style={[
+                    styles.adultsOnlyNotice,
+                    compactLanding && styles.compactAdultsOnlyNotice,
                   ]}
                 >
-                  <Text style={styles.signupText}>Sign Up</Text>
-                </Pressable>
-                <Text style={styles.terms}>
+                  18+ ONLY · A DATING PLATFORM FOR ADULTS
+                </Text>
+                <Text
+                  style={[
+                    styles.signupPrompt,
+                    compactLanding && styles.compactSignupPrompt,
+                  ]}
+                >
+                  You don't have an account?
+                </Text>
+                <Animated.View
+                  style={[
+                    styles.signupScaleWrapper,
+                    { transform: [{ scale: signupScale }] },
+                  ]}
+                >
+                  <Pressable
+                    accessibilityRole="button"
+                    disabled={!landingReady || isBusy}
+                    onPressIn={() =>
+                      animatePressScale(signupScale, 0.98, reduceMotion)
+                    }
+                    onPressOut={() =>
+                      animatePressScale(signupScale, 1, reduceMotion)
+                    }
+                    onPress={() => {
+                      setMode("sign-up");
+                      setShowEmailForm(true);
+                      setError("");
+                      setNotice("");
+                    }}
+                    style={({ pressed }) => [
+                      styles.signupButton,
+                      pressed && styles.buttonPressed,
+                      (!landingReady || isBusy) && styles.disabledButton,
+                    ]}
+                  >
+                    <Animated.View
+                      pointerEvents="none"
+                      style={[
+                        styles.signupHighlight,
+                        { transform: [{ translateX: signupShimmerX }] },
+                      ]}
+                    >
+                      <LinearGradient
+                        colors={[
+                          "rgba(255,255,255,0)",
+                          "rgba(255,255,255,0.27)",
+                          "rgba(221,168,184,0)",
+                        ]}
+                        start={{ x: 0, y: 0.5 }}
+                        end={{ x: 1, y: 0.5 }}
+                        style={styles.signupHighlightBeam}
+                      />
+                    </Animated.View>
+                    <Text style={styles.signupText}>Sign Up</Text>
+                  </Pressable>
+                </Animated.View>
+                {localStaffSignupEnabled ? (
+                  <SecondaryButton
+                    disabled={isBusy || !landingReady}
+                    label="Staff test signup (local only)"
+                    reducedMotion={reduceMotion}
+                    onPress={() => {
+                      setMode("local-staff-sign-up");
+                      setShowEmailForm(true);
+                      setError("");
+                      setNotice("");
+                    }}
+                    leading={null}
+                  />
+                ) : null}
+                <Text
+                  style={[styles.terms, compactLanding && styles.compactTerms]}
+                >
                   By clicking Login, you agree with our{" "}
                   <Text style={styles.termsAccent}>Terms</Text>.{"\n"}
                   Learn how we process your data in our{" "}
@@ -516,7 +989,25 @@ export function AuthScreen({
                   {"\nand "}
                   <Text style={styles.termsAccent}>Cookies Policy</Text>.
                 </Text>
-              </View>
+                <Text style={styles.productLabel}>A product of</Text>
+                <View
+                  accessibilityLabel={`A product of Mzansi Digital, version ${appVersion}`}
+                  accessible
+                  style={[
+                    styles.productAttribution,
+                    compactLanding && styles.compactProductAttribution,
+                  ]}
+                >
+                  <Image
+                    accessibilityLabel="Mzansi Digital"
+                    accessible
+                    resizeMode="contain"
+                    source={require("../../assets/Mzansi-Digital-Logo.png")}
+                    style={styles.productLogo}
+                  />
+                </View>
+                <Text style={styles.versionLabel}>Version {appVersion}</Text>
+              </Animated.View>
             </>
           )}
 
@@ -591,30 +1082,56 @@ function SecondaryButton({
   label,
   onPress,
   leading,
+  reducedMotion,
 }: {
   disabled: boolean;
   label: string;
   onPress: () => void;
   leading: ReactNode;
+  reducedMotion: boolean;
 }) {
+  const scale = useRef(new Animated.Value(1)).current;
+
   return (
-    <Pressable
-      accessibilityRole="button"
-      disabled={disabled}
-      onPress={onPress}
-      style={({ pressed }) => [
-        styles.loginButton,
-        disabled && styles.disabledButton,
-        pressed && styles.pressed,
-      ]}
-    >
-      <View style={styles.buttonContents}>
-        <View style={styles.buttonIcon}>{leading}</View>
-        <Text style={styles.loginButtonText}>{label}</Text>
-        <View style={styles.buttonIcon} />
-      </View>
-    </Pressable>
+    <Animated.View style={{ transform: [{ scale }] }}>
+      <Pressable
+        accessibilityRole="button"
+        disabled={disabled}
+        onPressIn={() => animatePressScale(scale, 0.98, reducedMotion)}
+        onPressOut={() => animatePressScale(scale, 1, reducedMotion)}
+        onPress={onPress}
+        style={({ pressed }) => [
+          styles.loginButton,
+          disabled && styles.disabledButton,
+          pressed && styles.buttonPressed,
+        ]}
+      >
+        <View style={styles.buttonContents}>
+          <View style={styles.buttonIcon}>{leading}</View>
+          <Text style={styles.loginButtonText}>{label}</Text>
+          <View style={styles.buttonIcon} />
+        </View>
+      </Pressable>
+    </Animated.View>
   );
+}
+
+function animatePressScale(
+  value: Animated.Value,
+  toValue: number,
+  reducedMotion: boolean,
+) {
+  if (reducedMotion) {
+    value.setValue(1);
+    return;
+  }
+  Animated.spring(value, {
+    toValue,
+    stiffness: 360,
+    damping: 24,
+    mass: 0.45,
+    useNativeDriver: Platform.OS !== "web",
+  }).start();
 }
 
 function toMessage(error: unknown): string {
@@ -691,6 +1208,10 @@ const styles = StyleSheet.create({
     top: 0,
     left: 0,
     right: 0,
+    zIndex: 0,
+  },
+  backgroundImage: {
+    ...StyleSheet.absoluteFill,
   },
   photoShade: {
     ...StyleSheet.absoluteFill,
@@ -712,27 +1233,47 @@ const styles = StyleSheet.create({
     right: 0,
     bottom: 0,
     height: "43%",
-    // backgroundColor: "rgba(139, 43, 48, 0.75)",
   },
   keyboard: {
     flex: 1,
+    position: "relative",
+    zIndex: 2,
   },
   landingContent: {
     flexGrow: 1,
     justifyContent: "space-between",
     paddingHorizontal: 30,
-    paddingTop: 160,
-    paddingBottom: 8,
+    paddingTop: 140,
+    paddingBottom: 30,
   },
   landingHero: {
     alignItems: "center",
-    marginBottom: 28,
+    position: "relative",
+  },
+  landingHeroGroup: {
+    alignItems: "center",
+  },
+  logoGlow: {
+    position: "absolute",
+    top: 37,
+    width: 286,
+    height: 94,
+    borderRadius: 999,
+    backgroundColor: "rgba(201,188,229,0.07)",
+    shadowColor: "#DDA8B8",
+    shadowOpacity: 0.28,
+    shadowRadius: 24,
+    elevation: 10,
   },
   heroEyebrow: {
     flexDirection: "row",
     alignItems: "center",
     gap: 9,
     marginBottom: 12,
+  },
+  compactHeroEyebrow: {
+    gap: 6,
+    marginBottom: 10,
   },
   heroEyebrowDot: {
     width: 4,
@@ -746,10 +1287,18 @@ const styles = StyleSheet.create({
     fontWeight: "700",
     letterSpacing: 2.4,
   },
+  compactWelcomeText: {
+    fontSize: 8,
+    letterSpacing: 1.6,
+  },
   welcomeLogo: {
     width: 260,
     height: 150,
     alignSelf: "center",
+  },
+  compactWelcomeLogo: {
+    width: 228,
+    height: 132,
   },
   heroAccent: {
     width: 34,
@@ -764,10 +1313,18 @@ const styles = StyleSheet.create({
     fontWeight: "500",
     letterSpacing: 0.2,
     marginTop: 13,
+    marginBottom: 28,
+  },
+  compactTagline: {
+    marginTop: 9,
+    marginBottom: 12,
   },
   landingActions: {
     gap: 9,
     marginBottom: 26,
+  },
+  compactLandingActions: {
+    marginBottom: 10,
   },
   loginButton: {
     minHeight: 54,
@@ -816,13 +1373,23 @@ const styles = StyleSheet.create({
     fontWeight: "700",
     letterSpacing: 1.2,
     marginBottom: 14,
+    alignItems: "center",
+    textAlign: "center",
+  },
+  compactAdultsOnlyNotice: {
+    marginBottom: 8,
   },
   signupPrompt: {
     color: "#F6E8E5",
     fontSize: 12,
     marginBottom: 10,
   },
+  compactSignupPrompt: {
+    marginBottom: 6,
+  },
   signupButton: {
+    position: "relative",
+    overflow: "hidden",
     minHeight: 54,
     alignSelf: "stretch",
     alignItems: "center",
@@ -832,19 +1399,76 @@ const styles = StyleSheet.create({
     borderRadius: 28,
     backgroundColor: "rgba(72,2,162,0.18)",
   },
+  signupScaleWrapper: {
+    alignSelf: "stretch",
+  },
+  signupHighlight: {
+    position: "absolute",
+    top: -24,
+    bottom: -24,
+    left: 0,
+    width: 58,
+    zIndex: 1,
+  },
+  signupHighlightBeam: {
+    width: 58,
+    height: "100%",
+    transform: [{ rotate: "18deg" }],
+  },
   signupText: {
     color: "#FFFDFC",
     fontSize: 15,
     fontWeight: "700",
+    zIndex: 2,
+  },
+  buttonPressed: {
+    opacity: 0.94,
   },
   terms: {
-    color: "#F2DFDC",
-    fontSize: 11,
-    lineHeight: 18,
+    color: "#FFF4F0",
+    fontSize: 12,
+    lineHeight: 19,
     textAlign: "center",
     marginTop: 34,
   },
+  compactTerms: {
+    fontSize: 11,
+    lineHeight: 17,
+    marginTop: 16,
+  },
+  productAttribution: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 8,
+    marginTop: 5,
+  },
+  compactProductAttribution: {
+    // marginTop: 16,
+  },
+  productLabel: {
+    color: "#F2DFDC",
+    fontSize: 12,
+    fontWeight: "600",
+    marginTop: 24,
+  },
+  productLogo: {
+    width: 132,
+    height: 38,
+    padding: 4,
+    borderRadius: 4,
+    backgroundColor: "rgba(255,255,255,0.92)",
+  },
+  versionLabel: {
+    color: "#F2DFDC",
+    fontSize: 10,
+    opacity: 0.85,
+    textAlign: "center",
+    marginTop: 6,
+  },
   termsAccent: {
+    color: "#FFFFFF",
+    fontWeight: "700",
     textDecorationLine: "underline",
   },
   formContent: {
@@ -1000,6 +1624,12 @@ const styles = StyleSheet.create({
     textAlign: "center",
     marginTop: 12,
     paddingHorizontal: 8,
+  },
+  localStaffNotice: {
+    color: "#F2DFDC",
+    fontSize: 11,
+    lineHeight: 16,
+    paddingHorizontal: 2,
   },
   resendConfirmation: {
     alignSelf: "center",
