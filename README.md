@@ -52,6 +52,21 @@ profile sets `VEYRA_ENVIRONMENT`, and the app reads only that environment's
 pair. Keep each EAS environment limited to its matching pair.
 `.env.example` does not create or populate EAS variables.
 
+## Production app releases
+
+`main` is the development branch and `production` is the release branch.
+Production Android and iOS builds are started manually from the GitHub Actions
+**Production release builds** workflow. Enter the full SHA of the candidate at
+the tip of `production`; the workflow reruns tests, migration validation,
+TypeScript validation, and the dependency security audit on that exact commit.
+The production build job then waits for approval from the protected GitHub
+`production` environment before using the EAS `production` profile.
+
+The workflow builds app artifacts only. It does not submit them to app stores or
+deploy database migrations or Supabase functions. Public app-version changes
+remain intentional release decisions; EAS remote versioning increments
+platform build numbers for production builds.
+
 Production is not a default. The app config rejects production selection
 outside the production EAS build profile and rejects any EAS profile whose
 environment selection does not match its mapping.

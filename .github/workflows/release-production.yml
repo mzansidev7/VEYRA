@@ -1,0 +1,107 @@
+name: Production release builds
+
+on:
+  workflow_dispatch:
+    inputs:
+      candidate_sha:
+        description: Full commit SHA of the production candidate selected for this run
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: veyra-production-release
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    name: Validate production candidate
+    runs-on: ubuntu-latest
+    outputs:
+      candidate_sha: ${{ steps.candidate.outputs.sha }}
+    steps:
+      - name: Check out the selected commit
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify production branch and exact candidate
+        id: candidate
+        env:
+          CANDIDATE_SHA: ${{ inputs.candidate_sha }}
+        run: |
+          if [[ "$GITHUB_REF" != "refs/heads/production" ]]; then
+            echo "Release workflow must be dispatched from production." >&2
+            exit 1
+          fi
+          if [[ ! "$CANDIDATE_SHA" =~ ^[0-9a-f]{40}$ || "$CANDIDATE_SHA" != "$GITHUB_SHA" ]]; then
+            echo "Candidate SHA must exactly match this production workflow run." >&2
+            exit 1
+          fi
+          echo "sha=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run Node tests
+        run: node --experimental-strip-types --test tests/*.test.mjs
+
+      - name: Audit dependencies
+        run: npm audit --audit-level=high
+
+      - name: Validate migrations against the production parent
+        run: |
+          base_sha="$(git rev-parse "${GITHUB_SHA}^")"
+          npm run validate:migrations -- --base "$base_sha"
+
+      - name: Validate TypeScript
+        run: npx tsc --noEmit
+
+  build:
+    name: Build production Android and iOS apps
+    needs: validate
+    if: github.ref == 'refs/heads/production' && needs.validate.outputs.candidate_sha == github.sha
+    runs-on: ubuntu-latest
+    environment:
+      name: production
+    steps:
+      - name: Check out the validated candidate
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ needs.validate.outputs.candidate_sha }}
+          persist-credentials: false
+
+      - name: Verify checked-out candidate
+        env:
+          CANDIDATE_SHA: ${{ needs.validate.outputs.candidate_sha }}
+        run: |
+          if [[ "$GITHUB_REF" != "refs/heads/production" || "$(git rev-parse HEAD)" != "$CANDIDATE_SHA" ]]; then
+            echo "Build checkout does not match the validated production candidate." >&2
+            exit 1
+          fi
+
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build Android and iOS with EAS
+        env:
+          EAS_BUILD_PROFILE: production
+          EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
+          VEYRA_ENVIRONMENT: production
+        run: npx --yes eas-cli@28.2.0 build --platform all --profile production --non-interactive
